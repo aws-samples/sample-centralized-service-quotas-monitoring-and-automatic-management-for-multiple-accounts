@@ -1,0 +1,3 @@
+# Lambda Quota Collector dependencies
+# boto3/botocore come from the Lambda runtime
+# No additional dependencies required

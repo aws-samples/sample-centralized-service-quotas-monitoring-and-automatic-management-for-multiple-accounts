@@ -1,0 +1,9 @@
+# Development and test dependencies. Not installed in the container image.
+-r requirements.txt
+pytest==9.0.3
+hypothesis==6.152.4
+# 5.1.22, not 5.2.0: moto 5.2.0 made sparse-GSI queries about twice as slow,
+# which breaks the 3 s budget of tests/perf (a test-only effect).
+moto[dynamodb,s3]==5.1.22
+PyYAML==6.0.2
+defusedxml==0.7.1

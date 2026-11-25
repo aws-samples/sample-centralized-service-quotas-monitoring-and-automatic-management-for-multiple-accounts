@@ -1,0 +1,115 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: "QuotaWarden - Cognito authentication"
+
+Parameters:
+  StackName:
+    Type: String
+    Default: quotawarden
+
+  CognitoDomainPrefix:
+    Type: String
+    Description: Globally unique prefix for Cognito Hosted UI domain
+
+  CallbackUrl:
+    Type: String
+    Description: OAuth callback URL
+
+  LogoutUrl:
+    Type: String
+    Description: Post-logout redirect URL
+
+  MfaConfiguration:
+    Type: String
+    Default: "ON"
+    AllowedValues: ["ON", "OPTIONAL"]
+    Description: >
+      TOTP MFA. "ON" (default) requires an authenticator app for every user.
+      "OPTIONAL" lets each user turn MFA on. Cognito accepts "ON" only when
+      the user pool is created; deploy.sh keeps an existing pool's setting.
+
+Resources:
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub "${StackName}-users"
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true
+      # Password reset by email only (no SMS), for users with a
+      # verified email such as an admin created with AdminEmail.
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+      MfaConfiguration: !Ref MfaConfiguration
+      EnabledMfas:
+        - SOFTWARE_TOKEN_MFA
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+
+  UserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      Domain: !Ref CognitoDomainPrefix
+      UserPoolId: !Ref UserPool
+
+  AppClient:
+    Type: AWS::Cognito::UserPoolClient
+    DependsOn: UserPoolDomain
+    Properties:
+      ClientName: !Sub "${StackName}-client"
+      UserPoolId: !Ref UserPool
+      GenerateSecret: true
+      # Logout revokes the refresh token at Cognito.
+      EnableTokenRevocation: true
+      RefreshTokenValidity: 12
+      TokenValidityUnits:
+        RefreshToken: hours
+      ExplicitAuthFlows:
+        - ALLOW_REFRESH_TOKEN_AUTH
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows:
+        - code
+      AllowedOAuthScopes:
+        - openid
+        - email
+        - profile
+      SupportedIdentityProviders:
+        - COGNITO
+      CallbackURLs:
+        - !Ref CallbackUrl
+      LogoutURLs:
+        - !Ref LogoutUrl
+
+  # Roles: QuotaWardenAdmins can change things (AM, bulk actions, resolve,
+  # rename, Collect Now, notifications); QuotaWardenViewers and users in no
+  # group can only read. deploy.sh adds the first "admin" user to Admins.
+  AdminsGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: QuotaWardenAdmins
+      Description: QuotaWarden administrators (read and change)
+      Precedence: 1
+      UserPoolId: !Ref UserPool
+  ViewersGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: QuotaWardenViewers
+      Description: QuotaWarden viewers (read only)
+      Precedence: 10
+      UserPoolId: !Ref UserPool
+Outputs:
+  UserPoolId:
+    Value: !Ref UserPool
+  AppClientId:
+    Value: !Ref AppClient
+  CognitoDomainUrl:
+    Value: !Sub "https://${CognitoDomainPrefix}.auth.${AWS::Region}.amazoncognito.com"
+  AdminsGroupName:
+    Value: !Ref AdminsGroup
+  ViewersGroupName:
+    Value: !Ref ViewersGroup

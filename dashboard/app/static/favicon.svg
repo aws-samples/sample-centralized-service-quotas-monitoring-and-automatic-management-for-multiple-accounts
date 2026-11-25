@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>QuotaWarden</title>
+  <!-- Shield with a gauge: QuotaWarden watches quota usage. -->
+  <path d="M32 3 L56 12 V30 C56 45 46 56 32 61 C18 56 8 45 8 30 V12 Z" fill="#232F3E" stroke="#FF9900" stroke-width="3" stroke-linejoin="round"/>
+  <path d="M18 38 A14 14 0 0 1 46 38" fill="none" stroke="#FFFFFF" stroke-width="4" stroke-linecap="round"/>
+  <path d="M32 38 L41 27" stroke="#FF9900" stroke-width="4" stroke-linecap="round"/>
+  <circle cx="32" cy="38" r="3.5" fill="#FF9900"/>
+</svg>

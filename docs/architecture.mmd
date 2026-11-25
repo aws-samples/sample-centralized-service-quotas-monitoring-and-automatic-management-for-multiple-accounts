@@ -1,0 +1,57 @@
+flowchart LR
+  user([Operator browser])
+  subgraph central["Central account - deployed with CloudFormation"]
+    direction TB
+    api[Amazon API Gateway REST API + AWS WAF<br/>Regional, TLS 1.3/1.2 security policy, STRICT<br/>stage /prod, WafRateLimit]
+    cog[Amazon Cognito user pool<br/>hosted sign-in<br/>QuotaWardenAdmins / QuotaWardenViewers]
+    subgraph vpc["VPC, 2 Availability Zones"]
+      subgraph pub["Public subnets - no inbound from the internet"]
+        nat[NAT gateway<br/>UseNatGateway, default true]
+      end
+      subgraph priv["Private subnets - UsePrivateSubnets, default true"]
+        authz[Lambda authorizer<br/>every request, no cache<br/>session cookie or API key]
+        web[Lambda web function<br/>dashboard + API, Lambda Web Adapter<br/>streamed responses<br/>no customer access]
+        sched[ECS Fargate: scheduler service<br/>discovery, Automatic Management,<br/>Health events, digests, dispatch<br/>read-only root filesystem, uid 10001]
+        vpce[VPC endpoints - CreateVpcEndpoints<br/>interface: sqs, sts, secretsmanager, logs,<br/>ecr.api, ecr.dkr, kms, sns, monitoring<br/>gateway: DynamoDB, S3]
+      end
+    end
+    sqs[Amazon SQS job queue<br/>one job per account + region<br/>+ DLQ]
+    lam[AWS Lambda: quota collector<br/>outside the VPC<br/>Service Quotas + CloudWatch usage<br/>Bedrock TPM/RPM per model]
+    ddb[(Amazon DynamoDB<br/>Accounts registry, quotas,<br/>summaries, records, sessions)]
+    sm[AWS Secrets Manager<br/>API key, session key, Cognito client secret,<br/>Slack webhook URL, Jira API token]
+    kms[AWS KMS<br/>ExternalId key, always<br/>unless KmsKeyArn is set: data key for tables,<br/>secrets, queues, logs, artifacts + separate SNS key]
+    sns[Amazon SNS alerts -> email<br/>Slack / Jira direct]
+    cw[CloudWatch<br/>logs - LogRetentionDays, API access logs<br/>alarms + operations dashboard]
+    s3[Amazon S3<br/>artifacts bucket<br/>S3 server access logs]
+  end
+  subgraph monitored["Each monitored account"]
+    direction TB
+    role[IAM role QuotaWarden-Direct-*<br/>read-only access +<br/>Automatic Management start/stop<br/>ExternalId required]
+    sq[Service Quotas<br/>+ Automatic Management]
+    cwm[CloudWatch usage metrics]
+  end
+  user -->|HTTPS, TLS 1.2+| api --> web
+  api -.->|authorize| authz
+  user <-->|sign-in redirect| cog
+  web -.->|validate token| cog
+  web --> ddb
+  authz --> ddb
+  sched --> ddb
+  web --> vpce
+  authz --> vpce
+  sched --> vpce
+  vpce -.-> sm
+  sched -->|egress: webhooks, other Regions| nat
+  web -->|egress: Cognito token endpoint| nat
+  sched -->|enqueue| sqs --> lam
+  lam --> ddb
+  ddb -.->|encrypt| kms
+  sched --> sns
+  lam -.-> cw
+  web -.-> cw
+  api -.->|access logs| cw
+  sched -.-> cw
+  sched -->|sts:AssumeRole + ExternalId| role
+  lam -->|sts:AssumeRole + ExternalId| role
+  role --> sq
+  role --> cwm

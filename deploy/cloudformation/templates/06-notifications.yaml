@@ -1,0 +1,144 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  QuotaWarden — SNS Notification Topics.
+  Creates two SNS topics for QuotaWarden notifications:
+  - Health Events (informational)
+  - Alerts (action required)
+  Both are encrypted at rest with KmsKeyArn, or by default with a
+  customer managed key this stack creates (alias/<StackName>-notifications).
+
+Parameters:
+  StackName:
+    Type: String
+    Default: quotawarden
+    MinLength: 3
+    MaxLength: 50
+    AllowedPattern: "^[a-z][a-z0-9-]*$"
+  AlertEmail:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+    ConstraintDescription: Empty, or one email address.
+    Description: >
+      Optional email address subscribed to both topics (and, through
+      deploy.sh, to the collector DLQ alarm). AWS sends a confirmation email;
+      nothing is delivered until the link in it is clicked.
+  KmsKeyArn:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:key/[0-9a-f-]+$"
+    ConstraintDescription: Empty, or a KMS key ARN.
+    Description: >
+      (Optional) Your customer managed KMS key for both topics. Its key
+      policy must let cloudwatch.amazonaws.com use the key
+      (docs/architecture.md). Empty: the stack creates its own customer
+      managed key for the topics (the AWS managed key alias/aws/sns can't be
+      used, because CloudWatch alarms cannot publish to a topic encrypted
+      with it).
+
+Conditions:
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
+  HasKmsKey: !Not [!Equals [!Ref KmsKeyArn, ""]]
+  CreateNotificationsKey: !Equals [!Ref KmsKeyArn, ""]
+
+Resources:
+  # Default topic key. Retained on stack deletion like the other QuotaWarden
+  # keys; destroy.sh --purge schedules its deletion.
+  NotificationsKey:
+    Type: AWS::KMS::Key
+    Condition: CreateNotificationsKey
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub "QuotaWarden ${StackName}: encrypts the SNS notification topics"
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          # IAM policies in this account decide who else may use the key
+          # (03-iam.yaml grants the scheduler task role).
+          - Sid: AccountAdministration
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"
+            Action: "kms:*"
+            Resource: "*"
+          # CloudWatch alarms of this stack publish to the encrypted topics.
+          - Sid: CloudWatchAlarmsPublish
+            Effect: Allow
+            Principal:
+              Service: cloudwatch.amazonaws.com
+            Action:
+              - "kms:Decrypt"
+              - "kms:GenerateDataKey*"
+            Resource: "*"
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${StackName}-*"
+      Tags:
+        - Key: Project
+          Value: !Ref StackName
+
+  NotificationsKeyAlias:
+    Type: AWS::KMS::Alias
+    Condition: CreateNotificationsKey
+    Properties:
+      AliasName: !Sub "alias/${StackName}-notifications"
+      TargetKeyId: !Ref NotificationsKey
+
+  HealthEventsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${StackName}-health-events"
+      DisplayName: !Sub "${StackName} Health Events"
+      KmsMasterKeyId: !If [HasKmsKey, !Ref KmsKeyArn, !GetAtt NotificationsKey.Arn]
+      Tags:
+        - Key: Project
+          Value: !Ref StackName
+
+  AlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${StackName}-alerts"
+      DisplayName: !Sub "${StackName} Alerts"
+      KmsMasterKeyId: !If [HasKmsKey, !Ref KmsKeyArn, !GetAtt NotificationsKey.Arn]
+      Tags:
+        - Key: Project
+          Value: !Ref StackName
+
+  HealthEventsEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      TopicArn: !Ref HealthEventsTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  AlertsEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      TopicArn: !Ref AlertsTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+Outputs:
+  HealthEventsTopicArn:
+    Value: !Ref HealthEventsTopic
+    Export:
+      Name: !Sub "${AWS::StackName}-HealthEventsTopicArn"
+
+  AlertsTopicArn:
+    Value: !Ref AlertsTopic
+    Export:
+      Name: !Sub "${AWS::StackName}-AlertsTopicArn"
+
+  NotificationsKmsKeyArn:
+    Description: >
+      KMS key of the topics (KmsKeyArn, or the key this stack created).
+      deploy.sh passes it to the IAM stack (scheduler publish grant).
+    Value: !If [HasKmsKey, !Ref KmsKeyArn, !GetAtt NotificationsKey.Arn]
+    Export:
+      Name: !Sub "${AWS::StackName}-NotificationsKmsKeyArn"

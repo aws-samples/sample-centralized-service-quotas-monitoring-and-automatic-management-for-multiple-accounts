@@ -1,0 +1,575 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  QuotaWarden — DynamoDB Database.
+  Creates all DynamoDB tables with PAY_PER_REQUEST billing.
+  DeletionPolicy: Retain ensures tables survive stack deletion.
+
+Parameters:
+  StackName:
+    Type: String
+    Default: quotawarden
+    MinLength: 3
+    MaxLength: 50
+    AllowedPattern: "^[a-z][a-z0-9-]*$"
+  KmsKeyArn:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:key/[0-9a-f-]+$"
+    ConstraintDescription: Empty, or a KMS key ARN.
+    Description: >
+      (Optional) Your own customer managed KMS key for the tables, secrets,
+      queues, log groups, image repository and artifacts bucket. Empty: this
+      stack creates alias/<StackName>-data. The DataKmsKeyArn output carries
+      the key in use. Your key's policy must allow the roles in the IAM stack
+      and the CloudWatch Logs service (docs/architecture.md, "Encryption").
+
+Conditions:
+  HasKmsKey: !Not [!Equals [!Ref KmsKeyArn, ""]]
+  CreateDataKey: !Equals [!Ref KmsKeyArn, ""]
+
+Resources:
+
+  HealthEvents:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "${StackName}-HealthEvents"
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !If [HasKmsKey, !Ref KmsKeyArn, !GetAtt DataKey.Arn]
+      KeySchema:
+        - AttributeName: event_arn
+          KeyType: HASH
+      AttributeDefinitions:
+        - AttributeName: event_arn
+          AttributeType: S
+        - AttributeName: account_id
+          AttributeType: S
+        - AttributeName: start_time
+          AttributeType: S
+      GlobalSecondaryIndexes:
+        - IndexName: EventsByAccount
+          KeySchema:
+            - AttributeName: account_id
+              KeyType: HASH
+            - AttributeName: start_time
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      # Remediation/alert events expire after 90 days (expires_ttl).
+      TimeToLiveSpecification:
+        AttributeName: expires_ttl
+        Enabled: true
+      Tags:
+        - Key: Project
+          Value: !Ref StackName
+
+  ServiceQuotas:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      # Point-in-time recovery on every table.
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      TableName: !Sub "${StackName}-ServiceQuotas"
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !If [HasKmsKey, !Ref KmsKeyArn, !GetAtt DataKey.Arn]
+      # Scale: one partition per (account, region): pk "<account>#<region>",
+      # sk "<service_code>#<quota_code>". UsageIndex is sparse: only rows with
+      # usage or a watch/warning/critical level carry usage_pk/usage_sk.
+      # AccountUsageIndex is sparse on the same rows: usage_acct (= pk) / sk,
+      # so one account's quota list reads only its in-use rows.
+      # Changing the key replaces the table; on an existing stack delete the
+      # old table first (the collector repopulates it).
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+        - AttributeName: sk
+          KeyType: RANGE
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+        - AttributeName: sk
+          AttributeType: S
+        - AttributeName: usage_pk
+          AttributeType: S
+        - AttributeName: usage_sk
+          AttributeType: S
+        - AttributeName: usage_acct
+          AttributeType: S
+      GlobalSecondaryIndexes:
+        - IndexName: UsageIndex
+          KeySchema:
+            - AttributeName: usage_pk
+              KeyType: HASH
+            - AttributeName: usage_sk
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+        - IndexName: AccountUsageIndex
+          KeySchema:
+            - AttributeName: usage_acct
+              KeyType: HASH
+            - AttributeName: sk
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      # Rows expire 30 days after their last update.
+      TimeToLiveSpecification:
+        AttributeName: expires_ttl
+        Enabled: true
+      Tags:
+        - Key: Project
+          Value: !Ref StackName
+
+  QuotaWardenRecords:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "${StackName}-QuotaWardenRecords"
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !If [HasKmsKey, !Ref KmsKeyArn, !GetAtt DataKey.Arn]
+      KeySchema:
+        - AttributeName: account_id
+          KeyType: HASH
+        - AttributeName: quota_key
+          KeyType: RANGE
+      AttributeDefinitions:
+        - AttributeName: account_id
+          AttributeType: S
+        - AttributeName: quota_key
+          AttributeType: S
+        - AttributeName: path_status
+          AttributeType: S
+        - AttributeName: last_updated
+          AttributeType: S
+      GlobalSecondaryIndexes:
+        - IndexName: QuotasByStatus
+          KeySchema:
+            - AttributeName: path_status
+              KeyType: HASH
+            - AttributeName: last_updated
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      Tags:
+        - Key: Project
+          Value: !Ref StackName
+
+  # Holds the _direct_scope row: the registered account IDs the scheduler
+  # publishes for the web tier (which can't read the account map).
+  AccountScope:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "${StackName}-AccountScope"
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !If [HasKmsKey, !Ref KmsKeyArn, !GetAtt DataKey.Arn]
+      KeySchema:
+        - AttributeName: account_id
+          KeyType: HASH
+      AttributeDefinitions:
+        - AttributeName: account_id
+          AttributeType: S
+      Tags:
+        - Key: Project
+          Value: !Ref StackName
+  QuotaWardenAccountConfig:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "${StackName}-QuotaWardenAccountConfig"
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !If [HasKmsKey, !Ref KmsKeyArn, !GetAtt DataKey.Arn]
+      KeySchema:
+        - AttributeName: account_id
+          KeyType: HASH
+      AttributeDefinitions:
+        - AttributeName: account_id
+          AttributeType: S
+      # Server-side dashboard sessions (_session#...) expire via TTL.
+      # Only rows with an expires_ttl attribute are affected.
+      TimeToLiveSpecification:
+        AttributeName: expires_ttl
+        Enabled: true
+      Tags:
+        - Key: Project
+          Value: !Ref StackName
+
+  QuotaWardenRegionConfig:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "${StackName}-QuotaWardenRegionConfig"
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !If [HasKmsKey, !Ref KmsKeyArn, !GetAtt DataKey.Arn]
+      KeySchema:
+        - AttributeName: account_id
+          KeyType: HASH
+        - AttributeName: region
+          KeyType: RANGE
+      AttributeDefinitions:
+        - AttributeName: account_id
+          AttributeType: S
+        - AttributeName: region
+          AttributeType: S
+      Tags:
+        - Key: Project
+          Value: !Ref StackName
+
+  QuotaWardenAssessments:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      # Point-in-time recovery on every table.
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      TableName: !Sub "${StackName}-QuotaWardenAssessments"
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !If [HasKmsKey, !Ref KmsKeyArn, !GetAtt DataKey.Arn]
+      KeySchema:
+        - AttributeName: account_id
+          KeyType: HASH
+        - AttributeName: quota_key
+          KeyType: RANGE
+      AttributeDefinitions:
+        - AttributeName: account_id
+          AttributeType: S
+        - AttributeName: quota_key
+          AttributeType: S
+      Tags:
+        - Key: Project
+          Value: !Ref StackName
+
+  # Scale: account registry. One item per monitored account: role_arn,
+  # external_id_ct (KMS ciphertext, see ExternalIdKey), name, am_mode,
+  # status (active|paused|removed). The web tier reads only the ByStatus
+  # index, which projects no ExternalId attribute; IAM denies it the table.
+  Accounts:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "${StackName}-Accounts"
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !If [HasKmsKey, !Ref KmsKeyArn, !GetAtt DataKey.Arn]
+      KeySchema:
+        - AttributeName: account_id
+          KeyType: HASH
+      AttributeDefinitions:
+        - AttributeName: account_id
+          AttributeType: S
+        - AttributeName: status
+          AttributeType: S
+      GlobalSecondaryIndexes:
+        - IndexName: ByStatus
+          KeySchema:
+            - AttributeName: status
+              KeyType: HASH
+            - AttributeName: account_id
+              KeyType: RANGE
+          Projection:
+            ProjectionType: INCLUDE
+            NonKeyAttributes:
+              - role_arn
+              - name
+              - am_mode
+              - created_at
+              - updated_at
+              - tags
+      Tags:
+        - Key: Project
+          Value: !Ref StackName
+
+  # Per-account and per-region rollups written by the collector, plus the
+  # portfolio summary written by the scheduler.
+  Summaries:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "${StackName}-Summaries"
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !If [HasKmsKey, !Ref KmsKeyArn, !GetAtt DataKey.Arn]
+      KeySchema:
+        - AttributeName: scope
+          KeyType: HASH
+        - AttributeName: kind
+          KeyType: RANGE
+      AttributeDefinitions:
+        - AttributeName: scope
+          AttributeType: S
+        - AttributeName: kind
+          AttributeType: S
+      TimeToLiveSpecification:
+        AttributeName: expires_ttl
+        Enabled: true
+      Tags:
+        - Key: Project
+          Value: !Ref StackName
+
+  # AM, enforce, pause/resume and Collect Now requests: the web tier puts,
+  # the scheduler claims and completes them.
+  AmRequests:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "${StackName}-AmRequests"
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !If [HasKmsKey, !Ref KmsKeyArn, !GetAtt DataKey.Arn]
+      KeySchema:
+        - AttributeName: request_id
+          KeyType: HASH
+        - AttributeName: target
+          KeyType: RANGE
+      AttributeDefinitions:
+        - AttributeName: request_id
+          AttributeType: S
+        - AttributeName: target
+          AttributeType: S
+        - AttributeName: status
+          AttributeType: S
+        - AttributeName: requested_at
+          AttributeType: S
+      GlobalSecondaryIndexes:
+        - IndexName: ByStatus
+          KeySchema:
+            - AttributeName: status
+              KeyType: HASH
+            - AttributeName: requested_at
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      TimeToLiveSpecification:
+        AttributeName: expires_ttl
+        Enabled: true
+      Tags:
+        - Key: Project
+          Value: !Ref StackName
+
+  # Notifications waiting for the hourly digest (pk "channel#<sns|slack|jira>").
+  Outbox:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "${StackName}-Outbox"
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !If [HasKmsKey, !Ref KmsKeyArn, !GetAtt DataKey.Arn]
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+        - AttributeName: sk
+          KeyType: RANGE
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+        - AttributeName: sk
+          AttributeType: S
+      TimeToLiveSpecification:
+        AttributeName: expires_ttl
+        Enabled: true
+      Tags:
+        - Key: Project
+          Value: !Ref StackName
+
+  # Server-side dashboard sessions.
+  Sessions:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "${StackName}-Sessions"
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !If [HasKmsKey, !Ref KmsKeyArn, !GetAtt DataKey.Arn]
+      KeySchema:
+        - AttributeName: session_id
+          KeyType: HASH
+      AttributeDefinitions:
+        - AttributeName: session_id
+          AttributeType: S
+      TimeToLiveSpecification:
+        AttributeName: expires_ttl
+        Enabled: true
+      Tags:
+        - Key: Project
+          Value: !Ref StackName
+
+  # Scale: customer-managed key for the ExternalIds in the Accounts
+  # table (envelope: kms:Encrypt/Decrypt with EncryptionContext
+  # {qw_stack, account_id}). IAM grants Decrypt to the scheduler and collector
+  # roles only; the key policy also denies Decrypt to the web task role.
+  # Retained with the tables so retained Accounts items stay readable.
+  ExternalIdKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub "QuotaWarden ${StackName}: encrypts customer ExternalIds in the Accounts table"
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AccountAdministration
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"
+            Action: "kms:*"
+            Resource: "*"
+          - Sid: DenyWebTierDecrypt
+            Effect: Deny
+            Principal:
+              AWS: "*"
+            Action: "kms:Decrypt"
+            Resource: "*"
+            Condition:
+              ArnLike:
+                aws:PrincipalArn: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${StackName}-web-task-role"
+      Tags:
+        - Key: Project
+          Value: !Ref StackName
+
+  ExternalIdKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub "alias/${StackName}-externalid"
+      TargetKeyId: !Ref ExternalIdKey
+
+  # Data key: created when KmsKeyArn is empty. deploy.sh reads the
+  # DataKmsKeyArn output and passes it as KmsKeyArn to the ECR, IAM, secrets,
+  # artifacts, service and collector stacks. IAM grants each role only the
+  # actions it needs, through kms:ViaService (03-iam.yaml, CollectorKmsPolicy).
+  # DynamoDB, SQS, Secrets Manager, S3 and ECR use the key on behalf of IAM
+  # callers or through their own grants, so the only service principal here
+  # is CloudWatch Logs, limited to its five log groups. Retained with the
+  # tables so retained items stay readable.
+  DataKey:
+    Type: AWS::KMS::Key
+    Condition: CreateDataKey
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub "QuotaWarden ${StackName}: encrypts tables, secrets, queues, log groups, the image repository and the artifacts bucket"
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AccountAdministration
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"
+            Action: "kms:*"
+            Resource: "*"
+          - Sid: CloudWatchLogsUse
+            Effect: Allow
+            Principal:
+              Service: !Sub "logs.${AWS::Region}.amazonaws.com"
+            Action:
+              - kms:Encrypt*
+              - kms:Decrypt*
+              - kms:ReEncrypt*
+              - kms:GenerateDataKey*
+              - kms:Describe*
+            Resource: "*"
+            Condition:
+              ArnEquals:
+                kms:EncryptionContext:aws:logs:arn:
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/ecs/${StackName}"
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${StackName}-QuotaCollector-logs"
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${StackName}-web"
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${StackName}-web-authorizer"
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/apigateway/${StackName}-dashboard"
+      Tags:
+        - Key: Project
+          Value: !Ref StackName
+
+  DataKeyAlias:
+    Type: AWS::KMS::Alias
+    Condition: CreateDataKey
+    Properties:
+      AliasName: !Sub "alias/${StackName}-data"
+      TargetKeyId: !Ref DataKey
+
+Outputs:
+  DataKmsKeyArn:
+    Description: >-
+      KMS key for the tables, secrets, queues, log groups, image repository
+      and artifacts bucket (KmsKeyArn when set, else the stack's data key)
+    Value: !If [HasKmsKey, !Ref KmsKeyArn, !GetAtt DataKey.Arn]
+    Export:
+      Name: !Sub "${AWS::StackName}-DataKmsKeyArn"
+
+  ExternalIdKeyArn:
+    Description: KMS key that encrypts the ExternalIds in the Accounts table
+    Value: !GetAtt ExternalIdKey.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-ExternalIdKeyArn"
+
+  AccountsTableName:
+    Description: Account registry table
+    Value: !Ref Accounts
+    Export:
+      Name: !Sub "${AWS::StackName}-AccountsTableName"

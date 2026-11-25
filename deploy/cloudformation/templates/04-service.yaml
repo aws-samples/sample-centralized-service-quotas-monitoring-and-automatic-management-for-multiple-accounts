@@ -1,0 +1,1201 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  QuotaWarden — web tier (API Gateway + Lambda) and the ECS scheduler.
+  Creates:
+    - API Gateway REST API (Regional, TLS 1.3/1.2 security policy, STRICT
+      endpoint access) with a prod stage, access logs and X-Ray tracing
+    - REQUEST Lambda authorizer on every method (session cookie or API
+      key; public allowlist for sign-in, health and static assets)
+    - Regional WAF web ACL on the stage (EnableWaf)
+    - Lambda web function from the ECR image (Lambda Web Adapter + Flask),
+      in the task subnets when they are private, with a live alias and
+      optional provisioned concurrency
+    - ECS cluster, log group and the scheduler service (Fargate)
+    - Alarms for collection cycles and notification delivery
+
+Parameters:
+  StackName:
+    Type: String
+    Default: quotawarden
+    MinLength: 3
+    MaxLength: 50
+    AllowedPattern: "^[a-z][a-z0-9-]*$"
+
+  PublicSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Two or more public subnets (used by the tasks unless TaskSubnetIds is set)
+  TaskSubnetIds:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: >
+      (Optional) Subnets for the Fargate tasks, from the networking stack's
+      TaskSubnetIds output. Empty means the tasks use PublicSubnetIds.
+  TaskAssignPublicIp:
+    Type: String
+    Default: ENABLED
+    AllowedValues: [ENABLED, DISABLED]
+    Description: >
+      ENABLED for tasks in public subnets, DISABLED for private subnets with
+      a NAT gateway (networking stack TaskAssignPublicIp output).
+
+  TaskSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+
+  TaskRoleArn:
+    Type: String
+    Description: Scheduler task role ARN (customer access)
+  WebTaskRoleArn:
+    Type: String
+    Description: Web role ARN (no customer access), the web Lambda function's execution role.
+
+  ExecutionRoleArn:
+    Type: String
+    Description: IAM role ARN used by Fargate to pull images and write logs
+
+  ImageUri:
+    Type: String
+    Description: Full ECR image URI including tag (e.g., 123.dkr.ecr.us-east-1.amazonaws.com/quotawarden:1.0.0)
+
+  # Both secrets are required. There is no plain-parameter fallback.
+  ApiKeySecretArn:
+    Type: String
+    AllowedPattern: "^arn:aws[a-z-]*:secretsmanager:.+"
+    ConstraintDescription: Required. Deploy the secrets stack (07-secrets.yaml) first.
+    Description: ARN of the Secrets Manager secret for API_KEY
+
+  FlaskSecretKeySecretArn:
+    Type: String
+    AllowedPattern: "^arn:aws[a-z-]*:secretsmanager:.+"
+    ConstraintDescription: Required. Deploy the secrets stack (07-secrets.yaml) first.
+    Description: ARN of the Secrets Manager secret for FLASK_SECRET_KEY
+
+  CognitoClientSecretArn:
+    Type: String
+    Default: ""
+    Description: ARN of the Secrets Manager secret for COGNITO_APP_CLIENT_SECRET
+
+  SnsHealthTopicArn:
+    Type: String
+    Default: ""
+    Description: SNS topic ARN for health event notifications
+
+  SnsAlertsTopicArn:
+    Type: String
+    Default: ""
+    Description: SNS topic ARN for alert notifications
+
+  LoadTestFakeAws:
+    Type: String
+    Default: "false"
+    AllowedValues: ["false", "true"]
+    Description: >
+      Load testing only. "true" lets the scheduler use synthetic AWS
+      responses, and only for synthetic account IDs in a stack whose name
+      contains "load". Keep "false" for every real deployment.
+  ReadonlyRootFilesystem:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >
+      Mount the container root file system read-only. /tmp is a writable task
+      volume. "false" is an escape hatch for debugging only.
+
+  KmsKeyArn:
+    Type: String
+    AllowedPattern: "^arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:key/[0-9a-f-]+$"
+    ConstraintDescription: A KMS key ARN.
+    Description: >
+      DataKmsKeyArn output of the database stack; deploy.sh passes it. It
+      encrypts the ECS, web function and API access log groups; its key policy
+      admits logs.<region>.amazonaws.com for those log groups
+      (docs/architecture.md).
+
+  # Lambda web function (API Gateway -> Lambda Web Adapter -> gunicorn/Flask).
+  WebFunctionMemory:
+    Type: Number
+    Default: 1024
+    AllowedValues: [512, 1024, 1769, 2048, 3008]
+    Description: >
+      Memory (MB) of the web Lambda function. CPU scales with memory; 1769 MB
+      is one full vCPU (docs/sizing.md).
+
+  WebProvisionedConcurrency:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    MaxValue: 20
+    Description: >
+      Provisioned concurrency on the web function's live alias. 0 (default)
+      means on-demand only: the first request on a new instance takes about
+      3-4.5 s (measured). Each unit is billed per hour, about US$11 per month
+      at 1,024 MB (docs/cost-estimates.md).
+
+  WebConfigRevision:
+    Type: String
+    Default: "0"
+    AllowedPattern: "^[A-Za-z0-9._-]{1,64}$"
+    Description: >
+      deploy.sh sets this to a hash of the service parameters, so a
+      configuration change publishes a new function version.
+
+  WebReservedConcurrency:
+    Type: Number
+    Default: 120
+    MinValue: 5
+    MaxValue: 1000
+    Description: >
+      Reserved concurrency of the web function: the most dashboard requests
+      served at once, and the share of the Region's Lambda concurrency kept
+      for it. Keep it above ApiThrottleBurstLimit (the default leaves 20 for
+      CSV exports, which hold an instance for minutes) and at least
+      WebProvisionedConcurrency. A Lambda throttle reaches the browser as a
+      500 from API Gateway; the stage throttle (429) is meant to act first.
+
+  WebAuthorizerReservedConcurrency:
+    Type: Number
+    Default: 120
+    MinValue: 2
+    MaxValue: 1000
+    Description: >
+      Reserved concurrency of the API Gateway authorizer function, which runs
+      for every request. Keep it at least WebReservedConcurrency and
+      ApiThrottleBurstLimit: on a cold start each new instance is busy for
+      about 3 s, so a burst needs one instance per simultaneous request.
+
+  ApiThrottleBurstLimit:
+    Type: Number
+    Default: 100
+    MinValue: 10
+    MaxValue: 5000
+    Description: >
+      API Gateway stage throttle: requests accepted at once (token bucket
+      size). Requests above it get 429 Too Many Requests. Keep it at or below
+      both reserved concurrencies so a burst is throttled with 429 by API
+      Gateway before Lambda throttles it.
+
+  ApiThrottleRateLimit:
+    Type: Number
+    Default: 100
+    MinValue: 1
+    MaxValue: 10000
+    Description: >
+      API Gateway stage throttle: steady requests per second (token refill
+      rate). Above it API Gateway answers 429.
+
+  WebMaxConcurrentExports:
+    Type: Number
+    Default: 10
+    MinValue: 1
+    MaxValue: 100
+    Description: >
+      Most CSV exports running at once in the whole deployment. An export
+      holds one web instance for up to 14 min (about 5 min for the full
+      1,000-account quotas export), also after the client has gone, so the
+      cap keeps exports from using up WebReservedConcurrency. Above it the
+      export gets 429 with Retry-After. Keep it at most WebReservedConcurrency
+      minus ApiThrottleBurstLimit (preflight checks).
+
+  WebMaxExportsPerUser:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    MaxValue: 10
+    Description: >
+      CSV exports one signed-in user may run at once (API key callers share
+      one count). A second one gets 429 with Retry-After.
+
+  WebAuthorizerRoleArn:
+    Type: String
+    AllowedPattern: "^arn:aws[a-z-]*:iam::[0-9]{12}:role/.+$"
+    Description: WebAuthorizerRoleArn output of the IAM stack.
+
+  ArtifactsBucket:
+    Type: String
+    AllowedPattern: "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"
+    Description: Artifacts bucket (08-artifacts.yaml) that holds the authorizer code ZIP.
+
+  WebAuthorizerCodeS3Key:
+    Type: String
+    AllowedPattern: "^lambda/web-authorizer-[0-9a-f]{64}[.]zip$"
+    Description: Content-addressed key of the authorizer ZIP (deploy.sh uploads it).
+
+  ApiGatewayCloudWatchRoleArn:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^arn:aws[a-z-]*:iam::[0-9]{12}:role/.+$"
+    ConstraintDescription: Empty, or an IAM role ARN.
+    Description: >
+      The Region's existing API Gateway CloudWatch Logs role
+      (aws apigateway get-account). Empty: this stack creates the role and
+      sets the account setting. deploy.sh passes it so an existing setting is
+      never overwritten.
+
+  SchedulerTaskCpu:
+    Type: String
+    Default: "512"
+    AllowedValues: ["256", "512", "1024", "2048", "4096"]
+    Description: CPU units for the scheduler task. Size for account x region fan-out (docs/sizing.md).
+
+  SchedulerTaskMemory:
+    Type: String
+    Default: "2048"
+    AllowedValues: ["1024", "2048", "4096", "8192", "16384"]
+    Description: >
+      Memory (MiB) for the scheduler task. Must be a valid Fargate pairing with
+      SchedulerTaskCpu (512 CPU => 1024-4096; 1024 CPU => 2048-8192;
+      2048 CPU => 4096-16384; 4096 CPU => 8192-16384 here).
+
+  # What QuotaWarden may change in customers' Automatic Management.
+  QuotaWardenMode:
+    Type: String
+    Default: "observe"
+    AllowedValues: ["observe", "notify_only", "notify_and_adjust"]
+    Description: >
+      observe (default) never changes AM and records what it would do.
+      notify_only / notify_and_adjust enable AM in that mode where it is not
+      configured. Choose notify_and_adjust only after customers opted in.
+
+  EnableWaf:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >
+      Attach a regional WAF web ACL (AWS managed common + known-bad-inputs
+      rules and a per-IP rate limit) to the API Gateway stage.
+
+  WafRateLimit:
+    Type: Number
+    Default: 1000
+    MinValue: 100
+    Description: Requests per 5 minutes per client IP before WAF blocks.
+
+  NotificationProtocols:
+    Type: String
+    Default: "email"
+    AllowedPattern: "^(email|https|sms|lambda|sqs)(,(email|https|sms|lambda|sqs))*$"
+    Description: >
+      Protocols the dashboard may subscribe to the alert topics,
+      comma-separated. Default email only. lambda/sqs endpoints must be in
+      this account and region.
+
+  QuotaWardenPaused:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Kill switch. "true" blocks every Start/StopAutoManagement call, by QuotaWarden or manual.
+
+  MaxEventAgeDays:
+    Type: String
+    Default: "7"
+    AllowedPattern: "^[0-9]+$"
+    Description: >
+      Health events whose latest change is older than this many days are
+      recorded but never notified. 0 disables the cutoff.
+  ReminderDays:
+    Type: String
+    Default: "7"
+    AllowedPattern: "^[0-9]+$"
+    Description: >
+      An Action required record that stays open gets one reminder per channel
+      every this many days. 0 turns reminders off.
+  EscalationDeltaPct:
+    Type: String
+    Default: "2"
+    AllowedPattern: "^[0-9]+(\\.[0-9]+)?$"
+    Description: >
+      A new Health event for a quota with an open record notifies again when
+      utilization rose by more than this many percentage points (or the level
+      rose, or another event type appeared).
+  AutoResolveBelowThreshold:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >
+      "true" resolves an Action required record when the collector reads the
+      quota below the warning threshold in AutoResolveCollections collections
+      in a row. Health event closures never resolve a record.
+  AutoResolveCollections:
+    Type: String
+    Default: "2"
+    AllowedPattern: "^[1-9][0-9]*$"
+    Description: Collections in a row below the threshold before an automatic resolve.
+
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+    AllowedValues: [1, 3, 7, 14, 30, 60, 90, 180, 365]
+
+  CognitoUserPoolId:
+    Type: String
+    Default: ""
+    Description: Cognito User Pool ID from the auth stack
+
+  CognitoAppClientId:
+    Type: String
+    Default: ""
+    Description: Cognito App Client ID from the auth stack
+
+  CognitoDomain:
+    Type: String
+    Default: ""
+    Description: Cognito Hosted UI domain URL from the auth stack
+
+  SlackWebhookUrlSecretArn:
+    Type: String
+    Default: ""
+    Description: ARN of the Secrets Manager secret for SLACK_WEBHOOK_URL
+
+  JiraApiTokenSecretArn:
+    Type: String
+    Default: ""
+    Description: ARN of the Secrets Manager secret for JIRA_API_TOKEN
+
+  JiraBaseUrl:
+    Type: String
+    Default: ""
+    Description: Jira instance base URL (e.g. https://yourcompany.atlassian.net)
+
+  JiraEmail:
+    Type: String
+    Default: ""
+    Description: Email address for Jira API authentication
+
+  JiraProjectKey:
+    Type: String
+    Default: ""
+    Description: Jira project key for ticket creation (e.g. OPS)
+
+  QuotaWarningPct:
+    Type: Number
+    Default: 80
+    MinValue: 1
+    MaxValue: 100
+    Description: Utilization % at which a quota is Warning (and alerted).
+  QuotaCriticalPct:
+    Type: Number
+    Default: 95
+    MinValue: 1
+    MaxValue: 100
+    Description: Utilization % at which a quota is Critical (and alerted).
+  QuotaWatchPct:
+    Type: String
+    Default: ""
+    Description: Utilization % for Watch. Empty = Warning minus 10.
+  RegionGapCheck:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >
+      Daily Cost Explorer check for spend in regions QuotaWarden does
+      not scan (USD 0.01 per account per day).
+  RegionAllowlist:
+    Type: String
+    Default: ""
+    Description: Comma-separated regions QuotaWarden collects in; empty processes nothing.
+
+  DirectRoleNamePrefix:
+    Type: String
+    Default: "QuotaWarden-Direct-"
+    Description: >
+      Required name prefix for direct customer roles (guardrail). Accepts
+      several, comma-separated (e.g. "QuotaWarden-Direct-,Example-Quota-").
+
+  DirectRoleSessionName:
+    Type: String
+    Default: "quotawarden-direct"
+    Description: RoleSessionName used when assuming a direct customer role.
+
+  SqsQueueUrl:
+    Type: String
+    Default: ""
+    Description: >
+      SQS queue URL for Lambda quota collection fan-out.
+      When set, the scheduler dispatches to SQS instead of collecting in-process.
+      Leave empty to use in-process collection (ECS-only mode).
+
+Conditions:
+  HasTaskSubnets: !Not [!Equals [!Join [",", !Ref TaskSubnetIds], ""]]
+  LoadTestFakeAwsOn: !Equals [!Ref LoadTestFakeAws, "true"]
+  HasAlertsTopic: !Not [!Equals [!Ref SnsAlertsTopicArn, ""]]
+  CreateWaf: !Equals [!Ref EnableWaf, "true"]
+  # Private subnets (with NAT): the web function joins the VPC. In public
+  # subnets a Lambda ENI gets no public IP, so the function runs outside the
+  # VPC and reaches Cognito and the AWS APIs directly.
+  WebInVpc: !Equals [!Ref TaskAssignPublicIp, "DISABLED"]
+  HasProvisionedConcurrency: !Not [!Equals [!Ref WebProvisionedConcurrency, 0]]
+  CreateApiGatewayAccount: !Equals [!Ref ApiGatewayCloudWatchRoleArn, ""]
+  ReadOnlyRoot: !Equals [!Ref ReadonlyRootFilesystem, "true"]
+
+Resources:
+
+  # ===========================================================================
+  # CloudWatch Logs
+  # ===========================================================================
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/ecs/${StackName}"
+      RetentionInDays: !Ref LogRetentionDays
+      KmsKeyId: !Ref KmsKeyArn
+
+  # ===========================================================================
+  # Alarms for failed cycles, no successful cycle in 26 h, and failed
+  # notification delivery. The scheduler logs QW_CYCLE_OK / QW_CYCLE_FAILED /
+  # QW_NOTIFY_FAILED / QW_NOTIFY_GIVE_UP (a notification that ran out of
+  # send attempts); metric filters turn them into metrics. Alarms go to the
+  # alerts topic.
+  # ===========================================================================
+  CycleOkMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref LogGroup
+      FilterPattern: '"QW_CYCLE_OK"'
+      MetricTransformations:
+        - MetricNamespace: !Sub "QuotaWarden/${StackName}"
+          MetricName: CycleSucceeded
+          MetricValue: "1"
+          DefaultValue: 0
+
+  CycleFailedMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref LogGroup
+      FilterPattern: '"QW_CYCLE_FAILED"'
+      MetricTransformations:
+        - MetricNamespace: !Sub "QuotaWarden/${StackName}"
+          MetricName: CycleFailed
+          MetricValue: "1"
+          DefaultValue: 0
+
+  NotifyFailedMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref LogGroup
+      FilterPattern: '?"QW_NOTIFY_FAILED" ?"QW_NOTIFY_GIVE_UP"'
+      MetricTransformations:
+        - MetricNamespace: !Sub "QuotaWarden/${StackName}"
+          MetricName: NotificationFailed
+          MetricValue: "1"
+          DefaultValue: 0
+
+  CycleFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${StackName}-collection-cycle-failed"
+      AlarmDescription: A QuotaWarden collection cycle failed (it is retried after 15 min, 1 h, 4 h).
+      Namespace: !Sub "QuotaWarden/${StackName}"
+      MetricName: CycleFailed
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlertsTopic, [!Ref SnsAlertsTopicArn], !Ref AWS::NoValue]
+
+  NoSuccessfulCycleAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${StackName}-no-successful-cycle-26h"
+      AlarmDescription: No QuotaWarden collection cycle has succeeded in the last 26 hours.
+      Namespace: !Sub "QuotaWarden/${StackName}"
+      MetricName: CycleSucceeded
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 26
+      DatapointsToAlarm: 26
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: !If [HasAlertsTopic, [!Ref SnsAlertsTopicArn], !Ref AWS::NoValue]
+
+  NotificationFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${StackName}-notification-delivery-failed"
+      AlarmDescription: A QuotaWarden notification failed to publish; it is retried next cycle.
+      Namespace: !Sub "QuotaWarden/${StackName}"
+      MetricName: NotificationFailed
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlertsTopic, [!Ref SnsAlertsTopicArn], !Ref AWS::NoValue]
+
+  # ===========================================================================
+  # ECS Cluster
+  # ===========================================================================
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Sub "${StackName}-cluster"
+      ClusterSettings:
+        - Name: containerInsights
+          Value: enabled
+      Tags:
+        - Key: Project
+          Value: !Ref StackName
+
+  # ===========================================================================
+  # Web tier: API Gateway REST API (Regional) -> Lambda (Lambda Web Adapter
+  # in the same image -> gunicorn/Flask). API Gateway terminates TLS with an
+  # enhanced security policy (TLS 1.3 and 1.2 only) on the default
+  # execute-api endpoint. Every route is authenticated in the app (Cognito
+  # session cookie; the API key on 3 read-only routes).
+  # ===========================================================================
+  WebLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${StackName}-web"
+      RetentionInDays: !Ref LogRetentionDays
+      KmsKeyId: !Ref KmsKeyArn
+
+  ApiAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/apigateway/${StackName}-dashboard"
+      RetentionInDays: !Ref LogRetentionDays
+      KmsKeyId: !Ref KmsKeyArn
+
+  WebFunction:
+    Type: AWS::Lambda::Function
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_116
+            comment: >-
+              API Gateway invokes the function synchronously; a function DLQ
+              applies only to asynchronous invocations, which it has none of.
+    Properties:
+      FunctionName: !Sub "${StackName}-web"
+      # The revision is in the function itself: Lambda refuses to publish a
+      # version when code and configuration are unchanged, so a revision that
+      # only reached WebFunctionVersion failed the second deploy.sh service pass.
+      Description: !Sub "QuotaWarden dashboard (Flask behind the Lambda Web Adapter) rev ${WebConfigRevision}"
+      PackageType: Image
+      Code:
+        ImageUri: !Ref ImageUri
+      Role: !Ref WebTaskRoleArn
+      Architectures:
+        - x86_64
+      MemorySize: !Ref WebFunctionMemory
+      # 900 s (the Lambda maximum) covers a full CSV export: the integration
+      # timeout of the streaming methods is also 900 s and the export budget
+      # (QW_EXPORT_DEADLINE_SECONDS) is 840 s. Other requests stop at their
+      # in-app DynamoDB budget (QW_REQUEST_DEADLINE_SECONDS, 25 s by default).
+      Timeout: 900
+      ReservedConcurrentExecutions: !Ref WebReservedConcurrency
+      # Environment encrypted with the data key (no secret values in it).
+      KmsKeyArn: !Ref KmsKeyArn
+      TracingConfig:
+        Mode: Active
+      LoggingConfig:
+        LogGroup: !Ref WebLogGroup
+        LogFormat: Text
+      VpcConfig: !If
+        - WebInVpc
+        - SecurityGroupIds:
+            - !Ref TaskSecurityGroupId
+          SubnetIds: !If [HasTaskSubnets, !Ref TaskSubnetIds, !Ref PublicSubnetIds]
+        - !Ref AWS::NoValue
+      Environment:
+        Variables:
+          QUOTA_WARNING_PCT: !Ref QuotaWarningPct
+          QUOTA_CRITICAL_PCT: !Ref QuotaCriticalPct
+          QUOTA_WATCH_PCT: !Ref QuotaWatchPct
+          REGION_ALLOWLIST: !Ref RegionAllowlist
+          NOTIFICATION_PROTOCOLS: !Ref NotificationProtocols
+          DIRECT_ROLE_NAME_PREFIX: !Ref DirectRoleNamePrefix
+          DIRECT_ROLE_SESSION_NAME: !Ref DirectRoleSessionName
+          TABLE_PREFIX: !Sub "${StackName}-"
+          SNS_HEALTH_TOPIC_ARN: !Ref SnsHealthTopicArn
+          SNS_ALERTS_TOPIC_ARN: !Ref SnsAlertsTopicArn
+          FLASK_DEBUG: "false"
+          # The scheduler always runs as its own ECS service.
+          ENABLE_SCHEDULER: "false"
+          QW_FAKE_AWS: "0"
+          QUOTAWARDEN_MAX_EVENT_AGE_DAYS: !Ref MaxEventAgeDays
+          QUOTAWARDEN_REMINDER_DAYS: !Ref ReminderDays
+          QUOTAWARDEN_ESCALATION_DELTA_PCT: !Ref EscalationDeltaPct
+          QUOTAWARDEN_AUTO_RESOLVE_BELOW_THRESHOLD: !Ref AutoResolveBelowThreshold
+          QUOTAWARDEN_AUTO_RESOLVE_COLLECTIONS: !Ref AutoResolveCollections
+          QUOTAWARDEN_MODE: !Ref QuotaWardenMode
+          QUOTAWARDEN_PAUSED: !Ref QuotaWardenPaused
+          COGNITO_USER_POOL_ID: !Ref CognitoUserPoolId
+          COGNITO_APP_CLIENT_ID: !Ref CognitoAppClientId
+          COGNITO_DOMAIN: !Ref CognitoDomain
+          JIRA_BASE_URL: !Ref JiraBaseUrl
+          JIRA_EMAIL: !Ref JiraEmail
+          JIRA_PROJECT_KEY: !Ref JiraProjectKey
+          SQS_QUEUE_URL: !Ref SqsQueueUrl
+          # Public URL https://<api-id>.execute-api.<region>.amazonaws.com/prod
+          DASHBOARD_DOMAIN: !Sub "${RestApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}"
+          QW_BASE_PATH: /prod
+          # Secret ARNs only; deploy/secret_env.py reads the values at start.
+          API_KEY_SECRET_ARN: !Ref ApiKeySecretArn
+          FLASK_SECRET_KEY_SECRET_ARN: !Ref FlaskSecretKeySecretArn
+          COGNITO_APP_CLIENT_SECRET_ARN: !Ref CognitoClientSecretArn
+          # Lambda Web Adapter -> gunicorn on 127.0.0.1:5000, streamed responses.
+          PORT: "5000"
+          AWS_LWA_PORT: "5000"
+          AWS_LWA_READINESS_CHECK_PATH: /api/v1/health
+          AWS_LWA_INVOKE_MODE: response_stream
+          GUNICORN_WORKERS: "1"
+          GUNICORN_THREADS: "8"
+          GUNICORN_WORKER_TMP_DIR: /tmp
+          # Budget of one streamed CSV export; it ends the file with a
+          # #truncated line when it runs out (docs/dashboard.md).
+          QW_EXPORT_DEADLINE_SECONDS: "840"
+          # Exports running at once, in total and per user (429 above).
+          QW_MAX_CONCURRENT_EXPORTS: !Ref WebMaxConcurrentExports
+          QW_MAX_EXPORTS_PER_USER: !Ref WebMaxExportsPerUser
+      Tags:
+        - Key: Project
+          Value: !Ref StackName
+
+  # A version snapshots code and environment. Its description changes with the
+  # image and the service parameters (WebConfigRevision), so every deploy that
+  # changes either publishes a new version for the live alias. The function's
+  # own description carries the same revision, so that publish never fails
+  # with "A version for this Lambda function exists".
+  WebFunctionVersion:
+    Type: AWS::Lambda::Version
+    Properties:
+      FunctionName: !Ref WebFunction
+      Description: !Sub "${ImageUri} rev ${WebConfigRevision}"
+
+  WebFunctionAlias:
+    Type: AWS::Lambda::Alias
+    Properties:
+      Name: live
+      FunctionName: !Ref WebFunction
+      FunctionVersion: !GetAtt WebFunctionVersion.Version
+      ProvisionedConcurrencyConfig: !If
+        - HasProvisionedConcurrency
+        - ProvisionedConcurrentExecutions: !Ref WebProvisionedConcurrency
+        - !Ref AWS::NoValue
+
+  WebInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref WebFunctionAlias
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${RestApi}/prod/*"
+
+  RestApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub "${StackName}-dashboard"
+      Description: QuotaWarden dashboard
+      EndpointConfiguration:
+        Types:
+          - REGIONAL
+      # TLS 1.3 and TLS 1.2 only on the default execute-api endpoint. STRICT
+      # rejects requests whose Host header does not match the SNI name.
+      SecurityPolicy: SecurityPolicy_TLS13_1_2_2021_06
+      EndpointAccessMode: STRICT
+      DisableExecuteApiEndpoint: false
+      Tags:
+        - Key: Project
+          Value: !Ref StackName
+
+  # ===========================================================================
+  # REQUEST authorizer: runs on every request (no identity source, no result
+  # cache). Public paths (health, sign-in, callback, logout, static assets)
+  # are allowed; the 3 external API routes need the API key; everything else
+  # needs a live session (signed cookie + Sessions row). The app still
+  # authenticates every route (defence in depth).
+  # ===========================================================================
+  WebAuthorizerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${StackName}-web-authorizer"
+      RetentionInDays: !Ref LogRetentionDays
+      KmsKeyId: !Ref KmsKeyArn
+
+  WebAuthorizerFunction:
+    Type: AWS::Lambda::Function
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_116
+            comment: >-
+              API Gateway invokes the authorizer synchronously; a function DLQ
+              applies only to asynchronous invocations.
+    Properties:
+      FunctionName: !Sub "${StackName}-web-authorizer"
+      Description: QuotaWarden dashboard API Gateway authorizer (session cookie / API key)
+      Runtime: python3.12
+      Handler: handler.handler
+      Code:
+        S3Bucket: !Ref ArtifactsBucket
+        S3Key: !Ref WebAuthorizerCodeS3Key
+      Role: !Ref WebAuthorizerRoleArn
+      Architectures:
+        - x86_64
+      MemorySize: 256
+      Timeout: 10
+      ReservedConcurrentExecutions: !Ref WebAuthorizerReservedConcurrency
+      KmsKeyArn: !Ref KmsKeyArn
+      TracingConfig:
+        Mode: Active
+      LoggingConfig:
+        LogGroup: !Ref WebAuthorizerLogGroup
+        LogFormat: Text
+      VpcConfig: !If
+        - WebInVpc
+        - SecurityGroupIds:
+            - !Ref TaskSecurityGroupId
+          SubnetIds: !If [HasTaskSubnets, !Ref TaskSubnetIds, !Ref PublicSubnetIds]
+        - !Ref AWS::NoValue
+      Environment:
+        Variables:
+          SESSIONS_TABLE: !Sub "${StackName}-Sessions"
+          STAGE_NAME: prod
+          FLASK_SECRET_KEY_SECRET_ARN: !Ref FlaskSecretKeySecretArn
+          API_KEY_SECRET_ARN: !Ref ApiKeySecretArn
+      Tags:
+        - Key: Project
+          Value: !Ref StackName
+
+  ApiAuthorizer:
+    Type: AWS::ApiGateway::Authorizer
+    Properties:
+      Name: session
+      RestApiId: !Ref RestApi
+      Type: REQUEST
+      # No identity source and no result cache: the authorizer runs for every
+      # request, including the signed-out ones (sign-in, callback).
+      AuthorizerResultTtlInSeconds: 0
+      AuthorizerUri: !Sub "arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${WebAuthorizerFunction.Arn}/invocations"
+
+  WebAuthorizerInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt WebAuthorizerFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${RestApi}/authorizers/${ApiAuthorizer}"
+
+  # A signed-out page request (authorizer Deny) goes to the app's sign-in
+  # start, which redirects to the Cognito Hosted UI.
+  ApiAccessDeniedResponse:
+    Type: AWS::ApiGateway::GatewayResponse
+    Properties:
+      RestApiId: !Ref RestApi
+      ResponseType: ACCESS_DENIED
+      StatusCode: "302"
+      ResponseParameters:
+        gatewayresponse.header.Location: "'/prod/auth/login'"
+        gatewayresponse.header.Cache-Control: "'no-store'"
+        gatewayresponse.header.Strict-Transport-Security: "'max-age=31536000; includeSubDomains'"
+        gatewayresponse.header.X-Content-Type-Options: "'nosniff'"
+      ResponseTemplates:
+        text/html: '<!doctype html><title>Sign in</title><a href="/prod/auth/login">Sign in</a>'
+        application/json: '{"error":{"code":401,"message":"Authentication required"}}'
+
+  # A signed-out API call (authorizer Unauthorized): 401 JSON, which the
+  # dashboard script answers by reloading the page (and so signing in).
+  ApiUnauthorizedResponse:
+    Type: AWS::ApiGateway::GatewayResponse
+    Properties:
+      RestApiId: !Ref RestApi
+      ResponseType: UNAUTHORIZED
+      StatusCode: "401"
+      ResponseParameters:
+        gatewayresponse.header.Cache-Control: "'no-store'"
+        gatewayresponse.header.Strict-Transport-Security: "'max-age=31536000; includeSubDomains'"
+        gatewayresponse.header.X-Content-Type-Options: "'nosniff'"
+      ResponseTemplates:
+        application/json: '{"error":{"code":401,"message":"Authentication required"}}'
+
+  # The authorizer function throttled (reserved concurrency used up) or failed
+  # to answer: 429 with Retry-After instead of API Gateway's 500. No request
+  # is let through; the browser and API clients retry. The
+  # <stack>-web-authorizer-throttles and -errors alarms (10-monitoring.yaml)
+  # report it.
+  ApiAuthorizerConfigurationErrorResponse:
+    Type: AWS::ApiGateway::GatewayResponse
+    Properties:
+      RestApiId: !Ref RestApi
+      ResponseType: AUTHORIZER_CONFIGURATION_ERROR
+      StatusCode: "429"
+      ResponseParameters:
+        gatewayresponse.header.Retry-After: "'2'"
+        gatewayresponse.header.Cache-Control: "'no-store'"
+        gatewayresponse.header.Strict-Transport-Security: "'max-age=31536000; includeSubDomains'"
+        gatewayresponse.header.X-Content-Type-Options: "'nosniff'"
+      ResponseTemplates:
+        application/json: '{"error":{"code":429,"message":"Too many requests, retry shortly"}}'
+
+  ApiAuthorizerFailureResponse:
+    Type: AWS::ApiGateway::GatewayResponse
+    Properties:
+      RestApiId: !Ref RestApi
+      ResponseType: AUTHORIZER_FAILURE
+      StatusCode: "429"
+      ResponseParameters:
+        gatewayresponse.header.Retry-After: "'2'"
+        gatewayresponse.header.Cache-Control: "'no-store'"
+        gatewayresponse.header.Strict-Transport-Security: "'max-age=31536000; includeSubDomains'"
+        gatewayresponse.header.X-Content-Type-Options: "'nosniff'"
+      ResponseTemplates:
+        application/json: '{"error":{"code":429,"message":"Too many requests, retry shortly"}}'
+
+  # Above the stage throttle (ApiThrottleBurstLimit / ApiThrottleRateLimit).
+  ApiThrottledResponse:
+    Type: AWS::ApiGateway::GatewayResponse
+    Properties:
+      RestApiId: !Ref RestApi
+      ResponseType: THROTTLED
+      StatusCode: "429"
+      ResponseParameters:
+        gatewayresponse.header.Retry-After: "'1'"
+        gatewayresponse.header.Cache-Control: "'no-store'"
+        gatewayresponse.header.Strict-Transport-Security: "'max-age=31536000; includeSubDomains'"
+        gatewayresponse.header.X-Content-Type-Options: "'nosniff'"
+      ResponseTemplates:
+        application/json: '{"error":{"code":429,"message":"Too many requests, retry shortly"}}'
+
+  ApiProxyResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref RestApi
+      ParentId: !GetAtt RestApi.RootResourceId
+      PathPart: "{proxy+}"
+
+  ApiRootMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !GetAtt RestApi.RootResourceId
+      HttpMethod: ANY
+      AuthorizationType: CUSTOM
+      AuthorizerId: !Ref ApiAuthorizer
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        ResponseTransferMode: STREAM
+        # Streamed responses may run up to 15 min (the API Gateway maximum);
+        # the 1,000-account quotas export takes about 5 min. The idle timeout
+        # of a stream is 5 min; the app sends a chunk every 500 rows.
+        TimeoutInMillis: 900000
+        Uri: !Sub "arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2021-11-15/functions/${WebFunctionAlias}/response-streaming-invocations"
+
+  ApiProxyMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref ApiProxyResource
+      HttpMethod: ANY
+      AuthorizationType: CUSTOM
+      AuthorizerId: !Ref ApiAuthorizer
+      RequestParameters:
+        method.request.path.proxy: true
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        ResponseTransferMode: STREAM
+        # Streamed responses may run up to 15 min (the API Gateway maximum);
+        # the 1,000-account quotas export takes about 5 min. The idle timeout
+        # of a stream is 5 min; the app sends a chunk every 500 rows.
+        TimeoutInMillis: 900000
+        Uri: !Sub "arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2021-11-15/functions/${WebFunctionAlias}/response-streaming-invocations"
+
+  # A change to the methods or gateway responses needs a new deployment:
+  # rename this logical ID
+  # (ApiDeploymentV3, ...) so CloudFormation creates one.
+  ApiDeploymentV2:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn:
+      - ApiRootMethod
+      - ApiProxyMethod
+      - ApiAccessDeniedResponse
+      - ApiUnauthorizedResponse
+      - ApiAuthorizerConfigurationErrorResponse
+      - ApiAuthorizerFailureResponse
+      - ApiThrottledResponse
+    Properties:
+      RestApiId: !Ref RestApi
+
+  # Account-level CloudWatch Logs role for API Gateway (one per Region). Only
+  # created when the Region has none (ApiGatewayCloudWatchRoleArn empty), and
+  # retained on delete because other APIs in the Region may rely on it.
+  ApiGatewayCloudWatchRole:
+    Type: AWS::IAM::Role
+    Condition: CreateApiGatewayAccount
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: apigateway.amazonaws.com
+            Action: sts:AssumeRole
+            # No aws:SourceAccount condition: with it API Gateway delivers no logs.
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonAPIGatewayPushToCloudWatchLogs"
+      Tags:
+        - Key: Project
+          Value: !Ref StackName
+
+  ApiGatewayAccount:
+    Type: AWS::ApiGateway::Account
+    Condition: CreateApiGatewayAccount
+    Properties:
+      CloudWatchRoleArn: !GetAtt ApiGatewayCloudWatchRole.Arn
+
+  ApiStage:
+    Type: AWS::ApiGateway::Stage
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_120
+            comment: >-
+              The methods stream responses (ResponseTransferMode STREAM),
+              which API Gateway caching does not support; responses are
+              per-user and must not be cached.
+    Properties:
+      RestApiId: !Ref RestApi
+      DeploymentId: !Ref ApiDeploymentV2
+      StageName: prod
+      # Referencing the account resource orders the stage after the logging
+      # role is set (a conditional DependsOn is not possible).
+      Description: !If
+        - CreateApiGatewayAccount
+        - !Sub "QuotaWarden dashboard (account settings ${ApiGatewayAccount})"
+        - QuotaWarden dashboard
+      TracingEnabled: true
+      AccessLogSetting:
+        DestinationArn: !GetAtt ApiAccessLogGroup.Arn
+        Format: '{"requestId":"$context.requestId","ip":"$context.identity.sourceIp","requestTime":"$context.requestTime","httpMethod":"$context.httpMethod","path":"$context.path","status":"$context.status","responseLength":"$context.responseLength","responseLatency":"$context.responseLatency","integrationLatency":"$context.integrationLatency","tlsVersion":"$context.tlsVersion","cipherSuite":"$context.cipherSuite","wafStatus":"$context.waf.status"}'
+      MethodSettings:
+        - ResourcePath: "/*"
+          HttpMethod: "*"
+          LoggingLevel: ERROR
+          DataTraceEnabled: false
+          MetricsEnabled: true
+          # The stage throttle is the limiter: at or below both reserved
+          # concurrencies, so a burst gets 429 here, not a Lambda throttle (500).
+          ThrottlingBurstLimit: !Ref ApiThrottleBurstLimit
+          ThrottlingRateLimit: !Ref ApiThrottleRateLimit
+      Tags:
+        - Key: Project
+          Value: !Ref StackName
+
+  # ===========================================================================
+  # Regional WAF on the API stage
+  # ===========================================================================
+  WebAcl:
+    Type: AWS::WAFv2::WebACL
+    Condition: CreateWaf
+    Properties:
+      Name: !Sub "${StackName}-web"
+      Scope: REGIONAL
+      DefaultAction:
+        Allow: {}
+      VisibilityConfig:
+        SampledRequestsEnabled: true
+        CloudWatchMetricsEnabled: true
+        MetricName: !Sub "${StackName}-waf"
+      Rules:
+        - Name: AWSManagedRulesCommonRuleSet
+          Priority: 0
+          OverrideAction:
+            None: {}
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesCommonRuleSet
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: common
+        - Name: AWSManagedRulesKnownBadInputsRuleSet
+          Priority: 1
+          OverrideAction:
+            None: {}
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesKnownBadInputsRuleSet
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: bad-inputs
+        - Name: RateLimitPerIp
+          Priority: 2
+          Action:
+            Block: {}
+          Statement:
+            RateBasedStatement:
+              Limit: !Ref WafRateLimit
+              AggregateKeyType: IP
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: rate-limit
+
+  WebAclAssociation:
+    Type: AWS::WAFv2::WebACLAssociation
+    Condition: CreateWaf
+    Properties:
+      ResourceArn: !Sub "arn:${AWS::Partition}:apigateway:${AWS::Region}::/restapis/${RestApi}/stages/${ApiStage}"
+      WebACLArn: !GetAtt WebAcl.Arn
+
+  # ===========================================================================
+  # Scheduler — same image, scheduler-only entrypoint.
+  # Runs the orchestrator + SQS dispatch and serves Collect Now requests that
+  # the web function queues in DynamoDB. No port, no inbound traffic.
+  # ===========================================================================
+  SchedulerTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "${StackName}-scheduler"
+      Cpu: !Ref SchedulerTaskCpu
+      Memory: !Ref SchedulerTaskMemory
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      RuntimePlatform:
+        CpuArchitecture: X86_64
+        OperatingSystemFamily: LINUX
+      TaskRoleArn: !Ref TaskRoleArn
+      ExecutionRoleArn: !Ref ExecutionRoleArn
+      Volumes:
+        - Name: tmp
+      ContainerDefinitions:
+        - Name: scheduler
+          Image: !Ref ImageUri
+          Essential: true
+          Command: ["python", "scheduler_worker.py"]
+          ReadonlyRootFilesystem: !If [ReadOnlyRoot, true, false]
+          MountPoints:
+            - SourceVolume: tmp
+              ContainerPath: /tmp
+              ReadOnly: false
+          Environment:
+            - Name: QUOTAWARDEN_REGION_GAP_CHECK
+              Value: !Ref RegionGapCheck
+            - Name: AWS_REGION
+              Value: !Ref AWS::Region
+            - Name: QUOTA_WARNING_PCT
+              Value: !Ref QuotaWarningPct
+            - Name: QUOTA_CRITICAL_PCT
+              Value: !Ref QuotaCriticalPct
+            - Name: QUOTA_WATCH_PCT
+              Value: !Ref QuotaWatchPct
+            - Name: REGION_ALLOWLIST
+              Value: !Ref RegionAllowlist
+            - Name: DIRECT_ROLE_NAME_PREFIX
+              Value: !Ref DirectRoleNamePrefix
+            - Name: DIRECT_ROLE_SESSION_NAME
+              Value: !Ref DirectRoleSessionName
+            - Name: TABLE_PREFIX
+              Value: !Sub "${StackName}-"
+            - Name: SNS_HEALTH_TOPIC_ARN
+              Value: !Ref SnsHealthTopicArn
+            - Name: SNS_ALERTS_TOPIC_ARN
+              Value: !Ref SnsAlertsTopicArn
+            - Name: FLASK_DEBUG
+              Value: "false"
+            - Name: ENABLE_SCHEDULER
+              Value: "true"
+            - Name: QW_FAKE_AWS
+              Value: !If [LoadTestFakeAwsOn, "1", "0"]
+            - Name: QUOTAWARDEN_MAX_EVENT_AGE_DAYS
+              Value: !Ref MaxEventAgeDays
+            - Name: QUOTAWARDEN_REMINDER_DAYS
+              Value: !Ref ReminderDays
+            - Name: QUOTAWARDEN_ESCALATION_DELTA_PCT
+              Value: !Ref EscalationDeltaPct
+            - Name: QUOTAWARDEN_AUTO_RESOLVE_BELOW_THRESHOLD
+              Value: !Ref AutoResolveBelowThreshold
+            - Name: QUOTAWARDEN_AUTO_RESOLVE_COLLECTIONS
+              Value: !Ref AutoResolveCollections
+            - Name: QUOTAWARDEN_MODE
+              Value: !Ref QuotaWardenMode
+            - Name: QUOTAWARDEN_PAUSED
+              Value: !Ref QuotaWardenPaused
+            - Name: JIRA_BASE_URL
+              Value: !Ref JiraBaseUrl
+            - Name: JIRA_EMAIL
+              Value: !Ref JiraEmail
+            - Name: JIRA_PROJECT_KEY
+              Value: !Ref JiraProjectKey
+            - Name: SQS_QUEUE_URL
+              Value: !Ref SqsQueueUrl
+          Secrets:
+            - Name: FLASK_SECRET_KEY
+              ValueFrom: !Ref FlaskSecretKeySecretArn
+            - Name: SLACK_WEBHOOK_URL
+              ValueFrom: !Ref SlackWebhookUrlSecretArn
+            - Name: JIRA_API_TOKEN
+              ValueFrom: !Ref JiraApiTokenSecretArn
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: scheduler
+
+  SchedulerService:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: !Sub "${StackName}-scheduler"
+      Cluster: !Ref Cluster
+      LaunchType: FARGATE
+      DesiredCount: 1
+      TaskDefinition: !Ref SchedulerTaskDefinition
+      # Never run two schedulers at once: stop the old task before starting
+      # the new one during deployments.
+      DeploymentConfiguration:
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+        MinimumHealthyPercent: 0
+        MaximumPercent: 100
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: !Ref TaskAssignPublicIp
+          SecurityGroups:
+            - !Ref TaskSecurityGroupId
+          Subnets: !If [HasTaskSubnets, !Ref TaskSubnetIds, !Ref PublicSubnetIds]
+
+Outputs:
+  DashboardDomainName:
+    Description: Dashboard hostname (the API Gateway execute-api endpoint)
+    Value: !Sub "${RestApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}"
+
+  DashboardUrl:
+    Description: Dashboard URL (HTTPS, TLS 1.2 or later, via API Gateway)
+    Value: !Sub "https://${RestApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/prod/"
+
+  RestApiId:
+    Value: !Ref RestApi
+
+  ApiName:
+    Description: REST API name (CloudWatch ApiName dimension) for the monitoring stack
+    Value: !Sub "${StackName}-dashboard"
+
+  ApiStageName:
+    Value: !Ref ApiStage
+
+  WebFunctionName:
+    Description: Web Lambda function name (CloudWatch FunctionName dimension)
+    Value: !Ref WebFunction
+
+  ClusterName:
+    Value: !Ref Cluster
+    Export:
+      Name: !Sub "${AWS::StackName}-ClusterName"
+
+  SchedulerServiceName:
+    Value: !GetAtt SchedulerService.Name

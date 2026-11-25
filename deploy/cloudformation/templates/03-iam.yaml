@@ -1,0 +1,629 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  QuotaWarden — IAM roles.
+  Creates the scheduler task role (sts:AssumeRole on the
+  DirectRoleNamePrefix roles, ExternalId decrypt, DynamoDB, SNS, SQS; every
+  Service Quotas, Health and Support call runs with the assumed customer
+  role), the web role for the web Lambda function (DynamoDB, SNS
+  subscription management and its three secrets only, no customer access)
+  and the execution role of the scheduler task (pulls images, writes logs).
+
+Parameters:
+  StackName:
+    Type: String
+    Default: quotawarden
+    MinLength: 3
+    MaxLength: 50
+    AllowedPattern: "^[a-z][a-z0-9-]*$"
+
+  DirectRoleNamePrefix:
+    Type: String
+    Default: "QuotaWarden-Direct-"
+    # Up to three comma-separated, non-empty prefixes: an empty prefix would
+    # turn the grant below into role/*.
+    AllowedPattern: "^[A-Za-z0-9+=.@_-]+(,[A-Za-z0-9+=.@_-]+){0,2}$"
+    Description: >
+      Name prefix(es) of the customer roles QuotaWarden may assume (up to
+      three, comma-separated). The task role may sts:AssumeRole on
+      arn:<partition>:iam::*:role/<prefix>* only. Which accounts are actually
+      assumed is decided by the account registry (Accounts table): only
+      registered, active accounts with a valid ExternalId.
+
+  AllowedOrgIds:
+    Type: String
+    Default: ""
+    Description: >
+      Optional comma-separated AWS Organizations IDs (o-...). When set, the
+      assumed role must belong to one of them (aws:ResourceOrgID).
+
+  AllowedOrgPaths:
+    Type: String
+    Default: ""
+    Description: >
+      Optional comma-separated organization paths
+      (o-.../r-.../ou-.../*). When set, the assumed role must sit under one
+      of them (aws:ResourceOrgPaths).
+  KmsKeyArn:
+    Type: String
+    AllowedPattern: "^arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:key/[0-9a-f-]+$"
+    ConstraintDescription: A KMS key ARN.
+    Description: >
+      DataKmsKeyArn output of the database stack; deploy.sh passes it. The
+      key of the tables, queue and secrets: the roles below may use it
+      through those services only (docs/architecture.md, "Encryption").
+  NotificationsKmsKeyArn:
+    Type: String
+    AllowedPattern: "^arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:key/[0-9a-f-]+$"
+    ConstraintDescription: A KMS key ARN.
+    Description: >
+      KMS key of the SNS topics: the NotificationsKmsKeyArn output of the
+      notifications stack (deploy.sh passes it). The scheduler task role may
+      use this key through SNS only, to publish to the encrypted topics.
+
+Conditions:
+  HasPrefix2: !Not [!Equals [!Select [1, !Split [",", !Join [",", [!Ref DirectRoleNamePrefix, "", ""]]]], ""]]
+  HasPrefix3: !Not [!Equals [!Select [2, !Split [",", !Join [",", [!Ref DirectRoleNamePrefix, "", ""]]]], ""]]
+  HasOrgIds: !Not [!Equals [!Ref AllowedOrgIds, ""]]
+  HasOrgPaths: !Not [!Equals [!Ref AllowedOrgPaths, ""]]
+  HasOrgScope: !Or [!Condition HasOrgIds, !Condition HasOrgPaths]
+
+Resources:
+
+  # ===========================================================================
+  # Task role — permissions the Flask app needs at runtime
+  # ===========================================================================
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${StackName}-task-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Tags:
+        - Key: Project
+          Value: !Ref StackName
+
+  TaskRoleDynamoDBPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "${StackName}-dynamodb-access"
+      Roles:
+        - !Ref TaskRole
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action:
+              - "dynamodb:DescribeTable"
+              - "dynamodb:GetItem"
+              - "dynamodb:PutItem"
+              - "dynamodb:UpdateItem"
+              - "dynamodb:DeleteItem"
+              - "dynamodb:Query"
+              - "dynamodb:Scan"
+              - "dynamodb:BatchGetItem"
+              - "dynamodb:BatchWriteItem"
+            Resource:
+              - !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${StackName}-*"
+              - !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${StackName}-*/index/*"
+
+  TaskRoleSNSPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "${StackName}-sns-access"
+      Roles:
+        - !Ref TaskRole
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action:
+              - "sns:Publish"
+              - "sns:Subscribe"
+              - "sns:Unsubscribe"
+              - "sns:ListSubscriptionsByTopic"
+            Resource:
+              - !Sub "arn:${AWS::Partition}:sns:${AWS::Region}:${AWS::AccountId}:${StackName}-*"
+
+  TaskRoleSQSPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "${StackName}-sqs-dispatch"
+      Roles:
+        - !Ref TaskRole
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          # sqs:SendMessage also authorizes SendMessageBatch.
+          - Sid: SQSSendMessages
+            Effect: Allow
+            Action:
+              - "sqs:SendMessage"
+              - "sqs:GetQueueAttributes"
+            Resource:
+              - !Sub "arn:${AWS::Partition}:sqs:${AWS::Region}:${AWS::AccountId}:${StackName}-*"
+
+  TaskRoleAwsApiPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "${StackName}-aws-api-access"
+      Roles:
+        - !Ref TaskRole
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: StsGetCallerIdentity
+            Effect: Allow
+            Action:
+              - "sts:GetCallerIdentity"
+            Resource: "*"
+          # Customer access: any role whose name starts with one of the
+          # DirectRoleNamePrefix values, optionally limited to the given
+          # organizations. The scheduler assumes a role only for an account
+          # that is registered and active in the Accounts table, with its
+          # ExternalId, so onboarding needs no stack update.
+          - Sid: StsDirectAssumeRole
+            Effect: Allow
+            Action:
+              - "sts:AssumeRole"
+            Resource:
+              - !Sub
+                - "arn:${AWS::Partition}:iam::*:role/${Prefix}*"
+                - Prefix: !Select [0, !Split [",", !Join [",", [!Ref DirectRoleNamePrefix, "", ""]]]]
+              - !If
+                - HasPrefix2
+                - !Sub
+                  - "arn:${AWS::Partition}:iam::*:role/${Prefix}*"
+                  - Prefix: !Select [1, !Split [",", !Join [",", [!Ref DirectRoleNamePrefix, "", ""]]]]
+                - !Ref AWS::NoValue
+              - !If
+                - HasPrefix3
+                - !Sub
+                  - "arn:${AWS::Partition}:iam::*:role/${Prefix}*"
+                  - Prefix: !Select [2, !Split [",", !Join [",", [!Ref DirectRoleNamePrefix, "", ""]]]]
+                - !Ref AWS::NoValue
+            Condition: !If
+              - HasOrgScope
+              - StringEquals: !If
+                  - HasOrgIds
+                  - aws:ResourceOrgID: !Split [",", !Ref AllowedOrgIds]
+                  - !Ref AWS::NoValue
+                ForAnyValue:StringLike: !If
+                  - HasOrgPaths
+                  - aws:ResourceOrgPaths: !Split [",", !Ref AllowedOrgPaths]
+                  - !Ref AWS::NoValue
+              - !Ref AWS::NoValue
+          # Decrypt the ExternalIds in the Accounts table: this stack's
+          # key (by alias) and this stack's encryption context only. The web
+          # role has no such grant and the key policy denies it.
+          - Sid: ExternalIdDecrypt
+            Effect: Allow
+            Action:
+              - "kms:Decrypt"
+            Resource: !Sub "arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*"
+            Condition:
+              ForAnyValue:StringEquals:
+                kms:ResourceAliases: !Sub "alias/${StackName}-externalid"
+              StringEquals:
+                kms:EncryptionContext:qw_stack: !Ref StackName
+  # Data key (KmsKeyArn) for the scheduler: tables and queue, through those
+  # services only. Topics use NotificationsKmsKeyArn
+  # (TaskRoleNotificationsKmsPolicy); secrets are injected by the execution
+  # role.
+  TaskRoleKmsPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "${StackName}-task-cmk"
+      Roles:
+        - !Ref TaskRole
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: UseCustomerManagedKey
+            Effect: Allow
+            Action:
+              - "kms:Decrypt"
+              - "kms:Encrypt"
+              - "kms:GenerateDataKey*"
+              - "kms:DescribeKey"
+            Resource: !Ref KmsKeyArn
+            Condition:
+              StringEquals:
+                kms:ViaService:
+                  - !Sub "dynamodb.${AWS::Region}.amazonaws.com"
+                  - !Sub "sqs.${AWS::Region}.amazonaws.com"
+  # Publish to the encrypted topics (06-notifications.yaml): the topic key
+  # only, through SNS only. The scheduler is the only QuotaWarden role that
+  # calls sns:Publish; the web role and the collector Lambda do not publish.
+  TaskRoleNotificationsKmsPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "${StackName}-task-notifications-kms"
+      Roles:
+        - !Ref TaskRole
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: PublishToEncryptedTopics
+            Effect: Allow
+            Action:
+              - "kms:GenerateDataKey*"
+              - "kms:Decrypt"
+            Resource: !Ref NotificationsKmsKeyArn
+            Condition:
+              StringEquals:
+                kms:ViaService: !Sub "sns.${AWS::Region}.amazonaws.com"
+  # ===========================================================================
+  # Web role — the execution role of the internet-facing dashboard (the web
+  # Lambda function, 04-service.yaml). No customer access: it reads and
+  # writes this stack's DynamoDB tables, manages SNS subscriptions and reads
+  # its three secrets. Enable/Disable AM and Collect Now are queued in
+  # DynamoDB and run by the scheduler, which uses TaskRole above. The logical
+  # ID and role name are unchanged from the ECS web task.
+  # ===========================================================================
+  WebTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${StackName}-web-task-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      # VPC network interfaces and writes to the function's log group.
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
+      Policies:
+        - PolicyName: web-dashboard
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: DashboardTables
+                Effect: Allow
+                Action:
+                  - "dynamodb:DescribeTable"
+                  - "dynamodb:GetItem"
+                  - "dynamodb:BatchGetItem"
+                  - "dynamodb:Query"
+                  - "dynamodb:Scan"
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${StackName}-*"
+                  - !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${StackName}-*/index/*"
+              # The web tier writes only sessions, AM requests, record
+              # resolution and Enforce/region settings (both config tables).
+              # It cannot change the account scope or any other table.
+              - Sid: DashboardWrites
+                Effect: Allow
+                Action:
+                  - "dynamodb:PutItem"
+                  - "dynamodb:UpdateItem"
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${StackName}-QuotaWardenAccountConfig"
+                  - !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${StackName}-QuotaWardenRegionConfig"
+              # Admin Resolve / Reopen: UpdateItem of the resolution
+              # attributes only. The list also names the table keys and the
+              # QuotasByStatus index keys (path_status, last_updated), which
+              # DynamoDB requires; ReturnValues can't return the whole item.
+              - Sid: RecordsResolve
+                Effect: Allow
+                Action:
+                  - "dynamodb:UpdateItem"
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${StackName}-QuotaWardenRecords"
+                Condition:
+                  ForAllValues:StringEquals:
+                    dynamodb:Attributes:
+                      - account_id
+                      - quota_key
+                      - path_status
+                      - last_updated
+                      - resolved_by
+                      - resolved_at
+                      - resolved_note
+                      - resolved_version
+                      - reopened_by
+                      - reopened_at
+                  StringEqualsIfExists:
+                    dynamodb:ReturnValues:
+                      - NONE
+                      - UPDATED_OLD
+                      - UPDATED_NEW
+              # The web tier queues AM / Collect Now requests in batches of up
+              # to 25 puts (BatchWriteItem, this table only); the scheduler
+              # updates request status. IAM can't tell a BatchWriteItem put
+              # from a delete, so the attribute list limits what a put may
+              # carry and a delete of a request item stays possible (see
+              # docs/permissions.md).
+              - Sid: AmRequestsPut
+                Effect: Allow
+                Action:
+                  - "dynamodb:PutItem"
+                  - "dynamodb:BatchWriteItem"
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${StackName}-AmRequests"
+                Condition:
+                  ForAllValues:StringEquals:
+                    dynamodb:Attributes:
+                      - request_id
+                      - target
+                      - batch_id
+                      - action
+                      - mode
+                      - status
+                      - requested_by
+                      - requested_at
+                      - expires_ttl
+                  StringEqualsIfExists:
+                    dynamodb:ReturnValues:
+                      - NONE
+              - Sid: SessionsReadWrite
+                Effect: Allow
+                Action:
+                  - "dynamodb:GetItem"
+                  - "dynamodb:PutItem"
+                  - "dynamodb:UpdateItem"
+                  - "dynamodb:DeleteItem"
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${StackName}-Sessions"
+              # The Accounts base table holds the ExternalId ciphertexts.
+              # The web tier reads accounts only through the ByStatus index,
+              # which projects no ExternalId attribute.
+              - Sid: NoAccountSecrets
+                Effect: Deny
+                Action:
+                  - "dynamodb:GetItem"
+                  - "dynamodb:BatchGetItem"
+                  - "dynamodb:Query"
+                  - "dynamodb:Scan"
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${StackName}-Accounts"
+              - Sid: NotificationSubscriptions
+                Effect: Allow
+                Action:
+                  - "sns:Subscribe"
+                  - "sns:Unsubscribe"
+                  - "sns:ListSubscriptionsByTopic"
+                  - "sns:GetSubscriptionAttributes"
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:sns:${AWS::Region}:${AWS::AccountId}:${StackName}-*"
+              - Sid: StsGetCallerIdentity
+                Effect: Allow
+                Action: "sts:GetCallerIdentity"
+                Resource: "*"
+              # The three secrets the web tier uses, read at start by
+              # deploy/secret_env.py. Slack and Jira are scheduler-only.
+              - Sid: WebSecretsRead
+                Effect: Allow
+                Action: "secretsmanager:GetSecretValue"
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${StackName}/api-key-??????"
+                  - !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${StackName}/flask-secret-key-??????"
+                  - !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${StackName}/cognito-client-secret-??????"
+              # X-Ray tracing of the function (active tracing). X-Ray has no
+              # resource-level permissions for these actions.
+              - Sid: XRayTraces
+                Effect: Allow
+                Action:
+                  - "xray:PutTraceSegments"
+                  - "xray:PutTelemetryRecords"
+                Resource: "*"
+              # Guardrail: even if a broader policy is attached later, the web
+              # tier can never get customer credentials or change AM.
+              - Sid: NoCustomerAccess
+                Effect: Deny
+                Action:
+                  - "sts:AssumeRole"
+                  - "sts:TagSession"
+                  - "servicequotas:StartAutoManagement"
+                  - "servicequotas:StopAutoManagement"
+                  - "sqs:SendMessage"
+                Resource: "*"
+              # Never the ExternalId key, by alias or by its encryption
+              # context (the key policy denies it too). Scoped to that key,
+              # so a customer managed KmsKeyArn stays usable for table reads.
+              - Sid: NoExternalIdDecrypt
+                Effect: Deny
+                Action: "kms:Decrypt"
+                Resource: "*"
+                Condition:
+                  ForAnyValue:StringEquals:
+                    kms:ResourceAliases: !Sub "alias/${StackName}-externalid"
+              - Sid: NoExternalIdContextDecrypt
+                Effect: Deny
+                Action: "kms:Decrypt"
+                Resource: "*"
+                Condition:
+                  "Null":
+                    kms:EncryptionContext:qw_stack: "false"
+      Tags:
+        - Key: Project
+          Value: !Ref StackName
+
+  # ===========================================================================
+  # Web authorizer role — the API Gateway REQUEST authorizer in front of the
+  # web function. It reads the cookie signing key and the API key, and looks
+  # up a session by ID. Nothing else.
+  # ===========================================================================
+  WebAuthorizerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${StackName}-web-authorizer-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      # VPC network interfaces and writes to the function's log group.
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
+      Policies:
+        - PolicyName: web-authorizer
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: AuthorizerSecretsRead
+                Effect: Allow
+                Action: "secretsmanager:GetSecretValue"
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${StackName}/flask-secret-key-??????"
+                  - !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${StackName}/api-key-??????"
+              - Sid: SessionLookup
+                Effect: Allow
+                Action: "dynamodb:GetItem"
+                Resource: !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${StackName}-Sessions"
+              - Sid: DataKeyViaServices
+                Effect: Allow
+                Action: "kms:Decrypt"
+                Resource: !Ref KmsKeyArn
+                Condition:
+                  StringEquals:
+                    kms:ViaService:
+                      - !Sub "secretsmanager.${AWS::Region}.amazonaws.com"
+                      - !Sub "dynamodb.${AWS::Region}.amazonaws.com"
+              # The function's environment is encrypted with the data key.
+              - Sid: DecryptOwnEnvironment
+                Effect: Allow
+                Action: "kms:Decrypt"
+                Resource: !Ref KmsKeyArn
+                Condition:
+                  StringEquals:
+                    kms:EncryptionContext:LambdaFunctionName: !Sub "${StackName}-web-authorizer"
+              - Sid: XRayTraces
+                Effect: Allow
+                Action:
+                  - "xray:PutTraceSegments"
+                  - "xray:PutTelemetryRecords"
+                Resource: "*"
+              - Sid: NoExternalIdDecrypt
+                Effect: Deny
+                Action: "kms:Decrypt"
+                Resource: "*"
+                Condition:
+                  ForAnyValue:StringEquals:
+                    kms:ResourceAliases: !Sub "alias/${StackName}-externalid"
+      Tags:
+        - Key: Project
+          Value: !Ref StackName
+
+  # ===========================================================================
+  # Execution role — Fargate uses this to pull images and write logs
+  # ===========================================================================
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${StackName}-execution-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
+      Tags:
+        - Key: Project
+          Value: !Ref StackName
+
+  # Allow execution role to fetch secrets from Secrets Manager at task start
+  ExecutionRoleSecretsPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "${StackName}-execution-secrets"
+      Roles:
+        - !Ref ExecutionRole
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: SecretsManagerRead
+            Effect: Allow
+            Action:
+              - "secretsmanager:GetSecretValue"
+            Resource: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${StackName}/*"
+
+  # Data key (KmsKeyArn) for the web tier: the tables (DynamoDB) and its
+  # secrets (Secrets Manager). It still cannot decrypt ExternalIds
+  # (NoExternalIdDecrypt / NoExternalIdContextDecrypt above).
+  WebTaskRoleKmsPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "${StackName}-web-cmk"
+      Roles:
+        - !Ref WebTaskRole
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: UseCustomerManagedKey
+            Effect: Allow
+            Action:
+              - "kms:Decrypt"
+              - "kms:Encrypt"
+              - "kms:GenerateDataKey*"
+              - "kms:DescribeKey"
+            Resource: !Ref KmsKeyArn
+            Condition:
+              StringEquals:
+                kms:ViaService: !Sub "dynamodb.${AWS::Region}.amazonaws.com"
+          - Sid: DecryptSecretsViaSecretsManager
+            Effect: Allow
+            Action: "kms:Decrypt"
+            Resource: !Ref KmsKeyArn
+            Condition:
+              StringEquals:
+                kms:ViaService: !Sub "secretsmanager.${AWS::Region}.amazonaws.com"
+          # The web function's environment is encrypted with the data key.
+          - Sid: DecryptOwnEnvironment
+            Effect: Allow
+            Action: "kms:Decrypt"
+            Resource: !Ref KmsKeyArn
+            Condition:
+              StringEquals:
+                kms:EncryptionContext:LambdaFunctionName: !Sub "${StackName}-web"
+  # Data key: ECS injects the encrypted secrets at task start with the
+  # execution role. Image pulls need no grant here: ECR decrypts with the
+  # grant it creates on the key at repository creation.
+  ExecutionRoleKmsPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "${StackName}-execution-cmk"
+      Roles:
+        - !Ref ExecutionRole
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DecryptSecretsWithCustomerManagedKey
+            Effect: Allow
+            Action: "kms:Decrypt"
+            Resource: !Ref KmsKeyArn
+            Condition:
+              StringEquals:
+                kms:ViaService: !Sub "secretsmanager.${AWS::Region}.amazonaws.com"
+Outputs:
+  TaskRoleArn:
+    Description: Scheduler task role (customer access)
+    Value: !GetAtt TaskRole.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-TaskRoleArn"
+
+  WebTaskRoleArn:
+    Description: Web task role (no customer access)
+    Value: !GetAtt WebTaskRole.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-WebTaskRoleArn"
+
+  WebAuthorizerRoleArn:
+    Description: Role of the API Gateway authorizer function
+    Value: !GetAtt WebAuthorizerRole.Arn
+
+  ExecutionRoleArn:
+    Value: !GetAtt ExecutionRole.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-ExecutionRoleArn"

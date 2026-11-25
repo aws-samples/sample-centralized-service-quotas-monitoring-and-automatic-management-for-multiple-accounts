@@ -1,0 +1,49 @@
+# OS files
+.DS_Store
+Thumbs.db
+
+# Editor files
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+
+# Temporary files
+*.tmp
+*.bak
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+*.egg
+.hypothesis/
+.pytest_cache/
+
+# Environment
+.env
+.env.local
+.env.*.local
+venv/
+.venv/
+env/
+
+# AWS
+.aws/
+
+# Deployment parameters with real values (start from parameters.example.json)
+deploy/cloudformation/parameters.json
+deploy/cloudformation/params-*.json
+
+# Admin password written by deploy.sh (delete after first login)
+quotawarden-admin-credentials.txt
+*-admin-credentials.txt
+
+# Build artefacts
+*.whl
+*.zip
+*.tar.gz

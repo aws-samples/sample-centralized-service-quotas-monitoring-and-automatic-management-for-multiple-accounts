@@ -1,0 +1,100 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  QuotaWarden — ECR repository for the container image.
+  Deploy this stack FIRST, then build and push the image, then deploy
+  the main stack with the image tag.
+
+Parameters:
+  StackName:
+    Type: String
+    Default: quotawarden
+    MinLength: 3
+    MaxLength: 50
+    AllowedPattern: "^[a-z][a-z0-9-]*$"
+
+  RepositoryName:
+    Type: String
+    Default: quotawarden
+    Description: Name for the ECR repository (lowercase).
+    AllowedPattern: "^[a-z0-9]+(?:[._-][a-z0-9]+)*$"
+
+  ImageRetentionCount:
+    Type: Number
+    Default: 10
+    MinValue: 1
+    MaxValue: 100
+    Description: Number of most-recent images to keep; older ones are deleted.
+
+  KmsKeyArn:
+    Type: String
+    AllowedPattern: "^arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:key/[0-9a-f-]+$"
+    ConstraintDescription: A KMS key ARN.
+    Description: >
+      DataKmsKeyArn output of the database stack; deploy.sh passes it.
+
+Resources:
+  EcrRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Ref RepositoryName
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      # Tags cannot be overwritten: a deployed tag always names the same image.
+      ImageTagMutability: IMMUTABLE
+      # Encryption can't change after the repository exists: deploy.sh skips
+      # this stack for an existing non-KMS repository (docs/deployment.md,
+      # "Upgrades").
+      EncryptionConfiguration:
+        EncryptionType: KMS
+        KmsKey: !Ref KmsKeyArn
+      # Lambda pulls the web function's image with the service principal;
+      # only functions of this stack (<StackName>-*) in this account.
+      RepositoryPolicyText:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: LambdaImagePull
+            Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action:
+              - ecr:BatchGetImage
+              - ecr:GetDownloadUrlForLayer
+            Condition:
+              StringLike:
+                aws:sourceArn: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${StackName}-*"
+      LifecyclePolicy:
+        LifecyclePolicyText: !Sub |
+          {
+            "rules": [
+              {
+                "rulePriority": 1,
+                "description": "Keep the ${ImageRetentionCount} most recent images",
+                "selection": {
+                  "tagStatus": "any",
+                  "countType": "imageCountMoreThan",
+                  "countNumber": ${ImageRetentionCount}
+                },
+                "action": { "type": "expire" }
+              }
+            ]
+          }
+      Tags:
+        - Key: Project
+          Value: !Ref StackName
+
+Outputs:
+  RepositoryUri:
+    Description: Full ECR repo URI; push images here
+    Value: !GetAtt EcrRepository.RepositoryUri
+    Export:
+      Name: !Sub "${AWS::StackName}-RepositoryUri"
+
+  RepositoryArn:
+    Value: !GetAtt EcrRepository.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-RepositoryArn"
+
+  RepositoryName:
+    Value: !Ref EcrRepository
+    Export:
+      Name: !Sub "${AWS::StackName}-RepositoryName"

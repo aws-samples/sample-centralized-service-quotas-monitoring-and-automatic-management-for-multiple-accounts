@@ -1,0 +1,205 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  QuotaWarden — Lambda Artifacts Bucket.
+  Managed S3 bucket for the quota-collector Lambda code ZIPs.
+  Versioning, encryption and Block Public Access keep earlier code ZIPs
+  for rollback and make the release path reproducible.
+Parameters:
+  StackName:
+    Type: String
+    Default: quotawarden
+    MinLength: 3
+    MaxLength: 50
+    AllowedPattern: "^[a-z][a-z0-9-]*$"
+    Description: Stack/name prefix. The bucket is named ${StackName}-artifacts-${AWS::AccountId}.
+  KmsKeyArn:
+    Type: String
+    AllowedPattern: "^arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:key/[0-9a-f-]+$"
+    ConstraintDescription: A KMS key ARN.
+    Description: >
+      DataKmsKeyArn output of the database stack; deploy.sh passes it. It
+      encrypts the artifacts bucket. The access-logs bucket always uses SSE-S3
+      because S3 server access log destinations support only SSE-S3.
+  AccessLogRetentionDays:
+    Type: Number
+    Default: 90
+    MinValue: 1
+    MaxValue: 3650
+    Description: Days to keep access log objects before they expire.
+
+Resources:
+  ArtifactsBucket:
+    Type: AWS::S3::Bucket
+    # The bucket policy must grant the S3 logging service before S3 accepts
+    # the logging target.
+    DependsOn: AccessLogsBucketPolicy
+    # Retain so a stack teardown never deletes released artifacts (rollback evidence).
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "${StackName}-artifacts-${AWS::AccountId}"
+      # Content-addressed keys are immutable, but versioning keeps a durable
+      # record of every object ever published under a key.
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !Ref KmsKeyArn
+            BucketKeyEnabled: true
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      # Age out old non-current versions so the bucket does not grow forever,
+      # while still keeping recent history for rollback.
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireNoncurrentArtifactVersions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 90
+          - Id: AbortIncompleteMultipartUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      # Server access logs go to the access-logs bucket under s3/artifacts/.
+      LoggingConfiguration:
+        DestinationBucketName: !Ref AccessLogsBucket
+        LogFilePrefix: s3/artifacts/
+
+  # Deny any non-TLS access to the artifacts.
+  ArtifactsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ArtifactsBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt ArtifactsBucket.Arn
+              - !Sub "${ArtifactsBucket.Arn}/*"
+            Condition:
+              Bool:
+                "aws:SecureTransport": false
+
+  # ===========================================================================
+  # Access-logs bucket, always created. It receives the artifacts bucket's
+  # server access logs (prefix s3/artifacts/) and its own server access logs
+  # (prefix s3/access-logs/). Private (Block Public Access on, ACLs off),
+  # SSE-S3, everything expires after AccessLogRetentionDays. API Gateway and
+  # Lambda log to CloudWatch Logs.
+  # ===========================================================================
+  AccessLogsBucket:
+    Type: AWS::S3::Bucket
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_145
+            comment: >-
+              S3 server access log destination buckets support only SSE-S3
+              (AES256) as default encryption, not SSE-KMS.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "${StackName}-access-logs-${AWS::AccountId}"
+      # Versioning keeps a log object that is overwritten or deleted early.
+      # The lifecycle below removes noncurrent versions after one day and
+      # cleans up the delete markers that expiry leaves.
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      # ACLs disabled: S3 server access logging writes through the bucket
+      # policy below (logging.s3.amazonaws.com), not through ACL grants.
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireAccessLogs
+            Status: Enabled
+            ExpirationInDays: !Ref AccessLogRetentionDays
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 1
+          - Id: RemoveExpiredDeleteMarkers
+            Status: Enabled
+            ExpiredObjectDeleteMarker: true
+          - Id: AbortIncompleteMultipartUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      # Server access logs of this bucket go into its own s3/access-logs/
+      # prefix, so every bucket in the stack has access logging. Writing
+      # those logs creates a small extra stream of log records; the
+      # ExpireAccessLogs rule above (no prefix filter) expires them after
+      # AccessLogRetentionDays like every other object here.
+      LoggingConfiguration:
+        LogFilePrefix: s3/access-logs/
+
+  AccessLogsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref AccessLogsBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt AccessLogsBucket.Arn
+              - !Sub "${AccessLogsBucket.Arn}/*"
+            Condition:
+              Bool:
+                "aws:SecureTransport": false
+          # S3 server access logs of the artifacts bucket, only from that
+          # bucket in this account. The ARN is built from the name to avoid a
+          # dependency cycle with ArtifactsBucket.
+          - Sid: AllowS3ServerAccessLogs
+            Effect: Allow
+            Principal:
+              Service: logging.s3.amazonaws.com
+            Action: "s3:PutObject"
+            Resource: !Sub "${AccessLogsBucket.Arn}/s3/artifacts/*"
+            Condition:
+              ArnLike:
+                "aws:SourceArn": !Sub "arn:${AWS::Partition}:s3:::${StackName}-artifacts-${AWS::AccountId}"
+              StringEquals:
+                "aws:SourceAccount": !Ref AWS::AccountId
+          # This bucket's own server access logs, only from this bucket.
+          - Sid: AllowS3ServerAccessLogsSelf
+            Effect: Allow
+            Principal:
+              Service: logging.s3.amazonaws.com
+            Action: "s3:PutObject"
+            Resource: !Sub "${AccessLogsBucket.Arn}/s3/access-logs/*"
+            Condition:
+              ArnLike:
+                "aws:SourceArn": !GetAtt AccessLogsBucket.Arn
+              StringEquals:
+                "aws:SourceAccount": !Ref AWS::AccountId
+Outputs:
+  ArtifactsBucketName:
+    Description: Name of the Lambda artifacts bucket.
+    Value: !Ref ArtifactsBucket
+    Export:
+      Name: !Sub "${StackName}-artifacts-bucket"
+
+  AccessLogsBucketName:
+    Description: Name of the access-logs bucket (S3 server access logs of the artifacts bucket and of itself).
+    Value: !Ref AccessLogsBucket

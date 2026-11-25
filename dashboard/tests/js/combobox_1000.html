@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>QuotaWarden components: 1,000 accounts, 10,000 rows</title>
+<!-- Static demo. Open this file in a browser; no server needed. -->
+<link rel="stylesheet" href="../../app/static/quotawarden.css">
+</head>
+<body>
+<div class="page on">
+ <div class="head"><div><h1>Account search with 1,000 accounts</h1>
+  <p>Type a name, customer or account ID (several words narrow the match). Arrow keys move, Enter picks, Esc closes, press / to focus.</p></div></div>
+ <div class="row">
+  <div class="cbo">
+   <input class="search" id="cboInput" placeholder="All accounts" aria-label="Account">
+   <div class="cbo-list" id="cboList"></div>
+   <div class="cbo-status" id="cboStatus" aria-live="polite"></div>
+  </div>
+  <select id="fAccount" hidden><option value="">All accounts</option></select>
+  <span class="hint" id="picked">Selected: all accounts</span>
+ </div>
+ <div class="head"><div><h1>Virtual table with 10,000 rows</h1><p id="vInfo"></p></div></div>
+ <div class="card at"><div id="vTable"></div></div>
+</div>
+<script src="../../app/static/qw_components.js"></script>
+<script src="fake_accounts.js"></script>
+<script src="combobox_1000_demo.js"></script>
+</body>
+</html>

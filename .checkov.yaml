@@ -1,0 +1,10 @@
+# No global skip-check: every suppression is inline in the template, next to
+# the resource, with a comment that says why.
+directory:
+  - deploy/cloudformation
+  - .github/workflows
+framework:
+  - cloudformation
+  - github_actions
+compact: true
+quiet: true

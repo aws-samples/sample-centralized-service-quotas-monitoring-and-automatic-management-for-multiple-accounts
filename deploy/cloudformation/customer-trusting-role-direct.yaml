@@ -1,0 +1,168 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  QuotaWarden — Customer Account Trusting Role.
+  Deploy this stack in each customer account to create a least-privilege IAM
+  role that the central QuotaWarden account can assume via STS (gated by a
+  mandatory ExternalId and limited to the QuotaWarden scheduler and collector
+  roles). After deployment, the QuotaWarden operator registers the role ARN
+  and ExternalId in the account registry (add-direct-account.sh).
+
+Parameters:
+  PartnerAccountId:
+    Type: String
+    Description: >
+      The AWS account ID of the partner running QuotaWarden (the provider
+      account that will assume this role).
+    AllowedPattern: "^[0-9]{12}$"
+    ConstraintDescription: Must be a 12-digit AWS account ID.
+
+  PartnerQuotaWardenStackName:
+    Type: String
+    Default: quotawarden
+    AllowedPattern: "^[a-z][a-z0-9-]{2,49}$"
+    ConstraintDescription: The StackName from the partner's QuotaWarden parameters file.
+    Description: >
+      The partner's QuotaWarden StackName. Only the QuotaWarden scheduler
+      role (<StackName>-task-role) and quota collector role
+      (<StackName>-quota-collector-role) in the partner account can assume
+      this role; no other identity in the partner account can.
+
+  ExternalId:
+    Type: String
+    NoEcho: true
+    MinLength: 8
+    MaxLength: 1224
+    Description: >
+      MANDATORY shared secret for confused-deputy protection. The partner must
+      present this exact value on every sts:AssumeRole call. Use a long,
+      random, per-customer string. Required — there is no default.
+
+  RoleName:
+    Type: String
+    Default: QuotaWarden-Direct-Collector
+    Description: >
+      Name for the direct trusting role. MUST start with "QuotaWarden-Direct-"
+      to match the partner's role-name guardrail.
+    AllowedPattern: "^QuotaWarden-Direct-[a-zA-Z0-9_+=,.@-]{1,44}$"
+    ConstraintDescription: Must start with "QuotaWarden-Direct-".
+
+Resources:
+
+  QuotaWardenDirectTrustingRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref RoleName
+      Description: >
+        Trusting role for QuotaWarden. Grants the central QuotaWarden
+        solution least-privilege access to manage Service Quotas
+        Automatic Management, collect Health events, and detect support levels.
+        Assumable only by the partner's QuotaWarden scheduler and collector
+        roles, and only with the correct ExternalId.
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowPartnerAssumeWithExternalId
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:aws:iam::${PartnerAccountId}:root"
+            Action:
+              - sts:AssumeRole
+            Condition:
+              StringEquals:
+                # Mandatory ExternalId — confused-deputy protection.
+                "sts:ExternalId": !Ref ExternalId
+              # The ExternalId is not a secret, so the caller's identity
+              # is the real control. The principal stays the account root, so
+              # this stack can be created before the partner's roles exist.
+              ArnEquals:
+                "aws:PrincipalArn":
+                  - !Sub "arn:aws:iam::${PartnerAccountId}:role/${PartnerQuotaWardenStackName}-task-role"
+                  - !Sub "arn:aws:iam::${PartnerAccountId}:role/${PartnerQuotaWardenStackName}-quota-collector-role"
+      Tags:
+        - Key: Purpose
+          Value: QuotaWarden-Direct-Access
+        - Key: ManagedBy
+          Value: CloudFormation
+        - Key: PartnerAccountId
+          Value: !Ref PartnerAccountId
+        - Key: OnboardingMode
+          Value: Direct
+
+  QuotaWardenDirectPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "${RoleName}-Policy"
+      Description: "Least-privilege permissions for QuotaWarden operations (direct)"
+      Roles:
+        - !Ref QuotaWardenDirectTrustingRole
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: ServiceQuotasManagement
+            Effect: Allow
+            Action:
+              - "servicequotas:GetServiceQuota"
+              - "servicequotas:ListServiceQuotas"
+              - "servicequotas:ListServices"
+              - "servicequotas:GetAutoManagementConfiguration"
+              - "servicequotas:StartAutoManagement"
+              - "servicequotas:StopAutoManagement"
+              - "servicequotas:ListRequestedServiceQuotaChangeHistory"
+            Resource: "*"
+          - Sid: HealthEventCollection
+            Effect: Allow
+            Action:
+              - "health:DescribeEvents"
+              - "health:DescribeEventDetails"
+              - "health:DescribeAffectedEntities"
+            Resource: "*"
+          - Sid: SupportLevelDetection
+            Effect: Allow
+            Action:
+              - "support:DescribeSeverityLevels"
+            Resource: "*"
+          - Sid: RegionDiscovery
+            Effect: Allow
+            Action:
+              - "ec2:DescribeRegions"
+            Resource: "*"
+          - Sid: CloudWatchQuotaAssessment
+            Effect: Allow
+            Action:
+              - "cloudwatch:GetMetricStatistics"
+              - "cloudwatch:GetMetricData"
+              - "cloudwatch:ListMetrics"
+            Resource: "*"
+          # Exact counts for quotas without a usage metric, and the
+          # region gap check (spend in regions QuotaWarden does not scan).
+          # All read-only. Without them QuotaWarden keeps working and shows
+          # "needs role update".
+          - Sid: QuotaUsageCounts
+            Effect: Allow
+            Action:
+              - "ec2:DescribeVpcs"
+              - "iam:GetAccountSummary"
+              - "ce:GetCostAndUsage"
+            Resource: "*"
+
+Outputs:
+  TrustingRoleArn:
+    Description: >
+      The ARN of the direct trusting role. The QuotaWarden operator registers
+      it, with the ExternalId you chose, using add-direct-account.sh.
+    Value: !GetAtt QuotaWardenDirectTrustingRole.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-DirectTrustingRoleArn"
+
+  TrustingRoleName:
+    Description: Name of the direct trusting role.
+    Value: !Ref RoleName
+
+  RegistrationHint:
+    Description: >
+      Registration command for the QuotaWarden operator (the ExternalId is
+      read from QW_EXTERNAL_ID or a hidden prompt, never the command line).
+    Value: !Sub >
+      ./deploy/scripts/add-direct-account.sh <parameters-file>
+      ${AWS::AccountId} ${QuotaWardenDirectTrustingRole.Arn}

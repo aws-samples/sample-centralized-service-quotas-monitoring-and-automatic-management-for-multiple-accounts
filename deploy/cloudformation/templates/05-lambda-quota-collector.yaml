@@ -1,0 +1,603 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  QuotaWarden — Lambda Quota Collector infrastructure.
+  Deploys SQS queue (with DLQ), Lambda function,
+  IAM execution role, SQS event source mapping, CloudWatch alarm, and SNS
+  notification for parallel quota collection.
+
+Parameters:
+  StackName:
+    Type: String
+    Default: quotawarden
+    MinLength: 3
+    MaxLength: 50
+    AllowedPattern: "^[a-z][a-z0-9-]*$"
+
+  CollectorMemorySize:
+    Type: Number
+    Default: 512
+    AllowedValues: [256, 512, 1024, 1536, 2048]
+    Description: >
+      Collector memory in MB. More memory also means more CPU, so long
+      jobs finish sooner; cost per job stays about the same.
+  RegionAllowlist:
+    Type: String
+    Default: ""
+    Description: Comma-separated regions QuotaWarden collects in; empty processes nothing.
+
+  DirectRoleNamePrefix:
+    Type: String
+    Default: "QuotaWarden-Direct-"
+    Description: >
+      Required name prefix for direct customer roles (guardrail). Accepts
+      several, comma-separated (e.g. "QuotaWarden-Direct-,Example-Quota-"),
+      up to three. The Lambda may sts:AssumeRole on
+      arn:<partition>:iam::*:role/<prefix>* only; which accounts it actually
+      assumes is decided by the account registry (Accounts table).
+    # An empty prefix would turn the grant into role/*.
+    AllowedPattern: "^[A-Za-z0-9+=.@_-]+(,[A-Za-z0-9+=.@_-]+){0,2}$"
+
+  DirectRoleSessionName:
+    Type: String
+    Default: "quotawarden-direct"
+    Description: RoleSessionName used when assuming a direct customer role.
+
+  AllowedOrgIds:
+    Type: String
+    Default: ""
+    Description: >
+      Optional comma-separated AWS Organizations IDs (o-...). When set, the
+      assumed role must belong to one of them (aws:ResourceOrgID).
+
+  AllowedOrgPaths:
+    Type: String
+    Default: ""
+    Description: >
+      Optional comma-separated organization paths
+      (o-.../r-.../ou-.../*). When set, the assumed role must sit under one
+      of them (aws:ResourceOrgPaths).
+
+  ReservedConcurrency:
+    Type: Number
+    Default: 60
+    MinValue: 1
+    MaxValue: 1000
+    Description: >
+      Reserved concurrent executions for the Lambda worker (1-1000). Keep it
+      at or above MaximumConcurrency and within the account's Lambda
+      concurrency quota.
+
+  MaximumConcurrency:
+    Type: Number
+    Default: 50
+    MinValue: 2
+    MaxValue: 1000
+    Description: >
+      Concurrent collector invocations from SQS. Must be at most
+      ReservedConcurrency. Daily capacity is about
+      MaximumConcurrency x 86400 / seconds-per-job (one job per account and
+      region). Sizing: 1,000 accounts x 4 regions = 4,000 jobs x 210 s / 50
+      = about 4.7 hours per day.
+
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653]
+    Description: Retention in days for the collector log group.
+
+  KmsKeyArn:
+    Type: String
+    AllowedPattern: "^arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:key/[0-9a-f-]+$"
+    ConstraintDescription: A KMS key ARN.
+    Description: >
+      DataKmsKeyArn output of the database stack; deploy.sh passes it. It
+      encrypts the queues and the collector log group.
+  NotificationsKmsKeyArn:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:key/[0-9a-f-]+$"
+    ConstraintDescription: Empty, or a KMS key ARN.
+    Description: >
+      KMS key of the DLQ alert topic: the NotificationsKmsKeyArn output of the
+      notifications stack (deploy.sh passes it). Empty uses that stack's key
+      alias/<StackName>-notifications.
+  LoadTestFakeAws:
+    Type: String
+    Default: "false"
+    AllowedValues: ["false", "true"]
+    Description: >
+      Load testing only. "true" lets the collector use synthetic AWS
+      responses, and only for synthetic account IDs in a stack whose name
+      contains "load". Keep "false" for every real deployment.
+
+  EnableEventSourceMapping:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >
+      Whether the SQS->Lambda trigger is active. Set to "false" to
+      stage the stack without the queue immediately driving the collector.
+
+  ArtifactsBucket:
+    Type: String
+    Description: S3 bucket name containing the Lambda artifact (code.zip).
+
+  LambdaCodeS3Key:
+    Type: String
+    Description: S3 key for the Lambda handler deployment package (code.zip).
+
+  DynamoTableQuotas:
+    Type: String
+    Default: ServiceQuotas
+    Description: DynamoDB table name for storing quota utilization data.
+
+  DynamoTableRegionConfig:
+    Type: String
+    Default: QuotaWardenRegionConfig
+    Description: DynamoDB table name for reading AM-enabled regions.
+
+  AlertsTopicArn:
+    Type: String
+    Default: ""
+    Description: >
+      QuotaWarden alerts topic. When set, the DLQ alarm also notifies it,
+      so alarms are delivered even without AlarmEmail.
+  QuotaWarningPct:
+    Type: Number
+    Default: 80
+    MinValue: 1
+    MaxValue: 100
+    Description: Utilization % at which a quota is Warning (and alerted).
+  QuotaCriticalPct:
+    Type: Number
+    Default: 95
+    MinValue: 1
+    MaxValue: 100
+    Description: Utilization % at which a quota is Critical (and alerted).
+  QuotaWatchPct:
+    Type: String
+    Default: ""
+    Description: Utilization % for Watch. Empty = Warning minus 10.
+  BedrockCheckEnabled:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >
+      Per-model Bedrock tokens/requests per minute from CloudWatch
+      (1-minute data, models with traffic only).
+  QuotaAlertsEnabled:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >
+      Email the alerts topic when a quota rises to Warning or Critical
+      (from QuotaWarden's own usage data, not only AWS Health events).
+  AlarmEmail:
+    Type: String
+    Default: ""
+    Description: >
+      Optional email address for DLQ alarm notifications.
+      Leave empty to skip email subscription (SNS topic still created).
+
+Conditions:
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, ""]]
+  HasAlertsTopic: !Not [!Equals [!Ref AlertsTopicArn, ""]]
+  EventSourceMappingEnabled: !Equals [!Ref EnableEventSourceMapping, "true"]
+  LoadTestFakeAwsOn: !Equals [!Ref LoadTestFakeAws, "true"]
+  HasPrefix2: !Not [!Equals [!Select [1, !Split [",", !Join [",", [!Ref DirectRoleNamePrefix, "", ""]]]], ""]]
+  HasPrefix3: !Not [!Equals [!Select [2, !Split [",", !Join [",", [!Ref DirectRoleNamePrefix, "", ""]]]], ""]]
+  HasOrgIds: !Not [!Equals [!Ref AllowedOrgIds, ""]]
+  HasOrgPaths: !Not [!Equals [!Ref AllowedOrgPaths, ""]]
+  HasOrgScope: !Or [!Condition HasOrgIds, !Condition HasOrgPaths]
+  HasNotificationsKey: !Not [!Equals [!Ref NotificationsKmsKeyArn, ""]]
+
+Resources:
+
+  # ===========================================================================
+  # SQS Queues
+  # ===========================================================================
+
+  QuotaWardenQuotaCollectionDLQ:
+    Type: AWS::SQS::Queue
+    # Retain queues across stack deletion so in-flight/failed jobs
+    # are not lost during a stack replace.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      QueueName: !Sub "${StackName}-QuotaCollectionDLQ"
+      # The data key (KmsKeyArn).
+      KmsMasterKeyId: !Ref KmsKeyArn
+      MessageRetentionPeriod: 1209600  # 14 days
+
+  QuotaWardenQuotaCollection:
+    Type: AWS::SQS::Queue
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      QueueName: !Sub "${StackName}-QuotaCollection"
+      # The data key (KmsKeyArn).
+      KmsMasterKeyId: !Ref KmsKeyArn
+      # Above the 900 s Lambda timeout, so a message is not redelivered
+      # while the first invocation still runs. Transient failures are
+      # retried with explicit follow-up messages, not by redelivery.
+      VisibilityTimeout: 1000
+      MessageRetentionPeriod: 345600  # 4 days
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt QuotaWardenQuotaCollectionDLQ.Arn
+        maxReceiveCount: 3
+  # ===========================================================================
+  # SNS Topic — DLQ Alert Notifications
+  # ===========================================================================
+
+  QuotaCollectorDLQAlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      # A customer managed key either way: CloudWatch alarms cannot publish
+      # to a topic encrypted with the AWS managed key alias/aws/sns. The
+      # notifications stack's key (deployed first by deploy.sh), passed as
+      # NotificationsKmsKeyArn, else its alias; its key policy admits this
+      # stack's alarms.
+      KmsMasterKeyId: !If [HasNotificationsKey, !Ref NotificationsKmsKeyArn, !Sub "alias/${StackName}-notifications"]
+      TopicName: !Sub "${StackName}-quota-collector-dlq-alert"
+      DisplayName: QuotaWarden Quota Collector DLQ Alert
+
+  QuotaCollectorDLQAlertSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties:
+      TopicArn: !Ref QuotaCollectorDLQAlertTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+  # ===========================================================================
+  # CloudWatch Alarm — DLQ Depth > 0
+  # ===========================================================================
+
+  QuotaCollectorDLQAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${StackName}-quota-collector-dlq-depth"
+      AlarmDescription: >
+        Fires when the QuotaWardenQuotaCollectionDLQ has one or more messages,
+        indicating Lambda quota collection failures that exhausted retries.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt QuotaWardenQuotaCollectionDLQ.QueueName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref QuotaCollectorDLQAlertTopic
+        - !If [HasAlertsTopic, !Ref AlertsTopicArn, !Ref AWS::NoValue]
+      OKActions:
+        - !Ref QuotaCollectorDLQAlertTopic
+
+  # ===========================================================================
+  # IAM Role — Lambda Execution (Least Privilege)
+  # ===========================================================================
+
+  QuotaWardenQuotaCollectorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${StackName}-quota-collector-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        # Customer access: roles whose name starts with one of the
+        # DirectRoleNamePrefix values, optionally limited to the given
+        # organizations. The handler assumes a role only for an account that
+        # is registered and active in the Accounts table, with its ExternalId.
+        - PolicyName: CustomerAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: StsDirectAssumeRole
+                Effect: Allow
+                Action:
+                  - sts:AssumeRole
+                Resource:
+                  - !Sub
+                    - "arn:${AWS::Partition}:iam::*:role/${Prefix}*"
+                    - Prefix: !Select [0, !Split [",", !Join [",", [!Ref DirectRoleNamePrefix, "", ""]]]]
+                  - !If
+                    - HasPrefix2
+                    - !Sub
+                      - "arn:${AWS::Partition}:iam::*:role/${Prefix}*"
+                      - Prefix: !Select [1, !Split [",", !Join [",", [!Ref DirectRoleNamePrefix, "", ""]]]]
+                    - !Ref AWS::NoValue
+                  - !If
+                    - HasPrefix3
+                    - !Sub
+                      - "arn:${AWS::Partition}:iam::*:role/${Prefix}*"
+                      - Prefix: !Select [2, !Split [",", !Join [",", [!Ref DirectRoleNamePrefix, "", ""]]]]
+                    - !Ref AWS::NoValue
+                Condition: !If
+                  - HasOrgScope
+                  - StringEquals: !If
+                      - HasOrgIds
+                      - aws:ResourceOrgID: !Split [",", !Ref AllowedOrgIds]
+                      - !Ref AWS::NoValue
+                    ForAnyValue:StringLike: !If
+                      - HasOrgPaths
+                      - aws:ResourceOrgPaths: !Split [",", !Ref AllowedOrgPaths]
+                      - !Ref AWS::NoValue
+                  - !Ref AWS::NoValue
+              # Decrypt the ExternalIds in the Accounts table: this
+              # stack's key (by alias) and this stack's encryption context.
+              - Sid: ExternalIdDecrypt
+                Effect: Allow
+                Action:
+                  - kms:Decrypt
+                Resource: !Sub "arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*"
+                Condition:
+                  ForAnyValue:StringEquals:
+                    kms:ResourceAliases: !Sub "alias/${StackName}-externalid"
+                  StringEquals:
+                    kms:EncryptionContext:qw_stack: !Ref StackName
+        - PolicyName: DynamoDBAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: WriteServiceQuotas
+                Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  # Handler writes via batch_writer() (BatchWriteItem).
+                  # Scoped to the ServiceQuotas table only.
+                  - dynamodb:BatchWriteItem
+                  # Read the previous record (history, alerted level).
+                  - dynamodb:BatchGetItem
+                  - dynamodb:GetItem
+                  - dynamodb:Query
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${DynamoTableQuotas}"
+                  - !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${DynamoTableQuotas}/index/*"
+              - Sid: ReadRegionConfig
+                Effect: Allow
+                Action:
+                  - dynamodb:Query
+                Resource: !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${DynamoTableRegionConfig}"
+              # Record per-region coverage. Only the key and coverage_*
+              # attributes may be touched, so the collector cannot change AM
+              # or enforce settings on the same row.
+              - Sid: WriteRegionCoverage
+                Effect: Allow
+                Action: dynamodb:UpdateItem
+                Resource: !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${DynamoTableRegionConfig}"
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:Attributes:
+                      - account_id
+                      - region
+                      - coverage_*
+                      - last_completed_at
+                      - in_flight_until
+              # Registry: one GetItem per job to check the account is
+              # registered and active and to read its ExternalId ciphertext.
+              - Sid: ReadAccountRegistry
+                Effect: Allow
+                Action: dynamodb:GetItem
+                Resource: !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${StackName}-Accounts"
+              - Sid: WriteSummaries
+                Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:Query
+                Resource: !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${StackName}-Summaries"
+              - Sid: WriteOutbox
+                Effect: Allow
+                Action: dynamodb:PutItem
+                Resource: !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${StackName}-Outbox"
+              # Monthly AM-coverage assessment: only the assessment fields of
+              # an AccountConfig row.
+              - Sid: WriteAssessmentStatus
+                Effect: Allow
+                Action: dynamodb:UpdateItem
+                Resource: !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${StackName}-QuotaWardenAccountConfig"
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:Attributes:
+                      - account_id
+                      - assessment_*
+                      - last_assessment_date
+              - Sid: WriteAssessments
+                Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:BatchWriteItem
+                Resource: !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${StackName}-QuotaWardenAssessments"
+
+        - PolicyName: SQSAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ConsumeMessages
+                Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                Resource: !GetAtt QuotaWardenQuotaCollection.Arn
+              # Follow-up jobs for services that failed transiently.
+              - Sid: SendFollowUps
+                Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt QuotaWardenQuotaCollection.Arn
+        - PolicyName: CloudWatchLogs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: WriteLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt CollectorLogGroup.Arn
+
+  # Data key (KmsKeyArn): read and write the encrypted tables, and receive
+  # from and send to the encrypted queue, through those services only.
+  CollectorKmsPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: CustomerManagedKey
+      Roles:
+        - !Ref QuotaWardenQuotaCollectorRole
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: UseCustomerManagedKey
+            Effect: Allow
+            Action:
+              - kms:Decrypt
+              - kms:Encrypt
+              - kms:GenerateDataKey*
+              - kms:DescribeKey
+            Resource: !Ref KmsKeyArn
+            Condition:
+              StringEquals:
+                kms:ViaService:
+                  - !Sub "dynamodb.${AWS::Region}.amazonaws.com"
+                  - !Sub "sqs.${AWS::Region}.amazonaws.com"
+  # ===========================================================================
+  # Log group: declared so it has a retention period. A new name: the
+  # Lambda auto-created /aws/lambda/<function> in existing stacks, and
+  # declaring that same name would fail on create.
+  # ===========================================================================
+  CollectorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      KmsKeyId: !Ref KmsKeyArn
+      LogGroupName: !Sub "/aws/lambda/${StackName}-QuotaCollector-logs"
+      RetentionInDays: !Ref LogRetentionDays
+      Tags:
+        - Key: Project
+          Value: !Ref StackName
+
+  # ===========================================================================
+  # Lambda Function — Quota Collector Worker
+  # ===========================================================================
+
+  QuotaWardenQuotaCollector:
+    Type: AWS::Lambda::Function
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_116
+            comment: >-
+              SQS-triggered: failed messages go to the source queue's redrive
+              DLQ (QuotaCollectionDLQ, maxReceiveCount 3). A function DLQ only
+              applies to asynchronous invocations, which this function has none of.
+          - id: CKV_AWS_117
+            comment: >-
+              The collector has no inbound path and reaches only AWS APIs (STS
+              into customer accounts, Service Quotas, CloudWatch, DynamoDB, SQS)
+              in many Regions. Running it outside a VPC avoids a NAT dependency
+              for cross-Region calls; access is controlled by IAM.
+          - id: CKV_AWS_173
+            comment: >-
+              The environment holds only table names, thresholds and flags, no
+              secrets; Lambda encrypts it at rest with an AWS managed key.
+    Properties:
+      FunctionName: !Sub "${StackName}-QuotaCollector"
+      Description: Collects service quota utilization for a single account+region. Region-level fan-out from ECS dispatcher.
+      Runtime: python3.12
+      Handler: handler.handler
+      MemorySize: !Ref CollectorMemorySize
+      Timeout: 900
+      ReservedConcurrentExecutions: !Ref ReservedConcurrency
+      Role: !GetAtt QuotaWardenQuotaCollectorRole.Arn
+      LoggingConfig:
+        LogFormat: Text
+        LogGroup: !Ref CollectorLogGroup
+      Code:
+        S3Bucket: !Ref ArtifactsBucket
+        S3Key: !Ref LambdaCodeS3Key
+      Environment:
+        Variables:
+          REGION_ALLOWLIST: !Ref RegionAllowlist
+          DIRECT_ROLE_NAME_PREFIX: !Ref DirectRoleNamePrefix
+          DIRECT_ROLE_SESSION_NAME: !Ref DirectRoleSessionName
+          DYNAMO_TABLE_QUOTAS: !Ref DynamoTableQuotas
+          DYNAMO_TABLE_REGION_CONFIG: !Ref DynamoTableRegionConfig
+          CW_WORKERS: "5"
+          SERVICE_API_ATTEMPTS: "5"
+          QUOTA_WARNING_PCT: !Ref QuotaWarningPct
+          QUOTA_CRITICAL_PCT: !Ref QuotaCriticalPct
+          QUOTA_WATCH_PCT: !Ref QuotaWatchPct
+          QUOTA_ALERTS_ENABLED: !Ref QuotaAlertsEnabled
+          BEDROCK_CHECK_ENABLED: !Ref BedrockCheckEnabled
+          ALERTS_TOPIC_ARN: !Ref AlertsTopicArn
+          QW_STACK_NAME: !Ref StackName
+          TABLE_ACCOUNTS: !Sub "${StackName}-Accounts"
+          TABLE_SUMMARIES: !Sub "${StackName}-Summaries"
+          TABLE_OUTBOX: !Sub "${StackName}-Outbox"
+          TABLE_ACCOUNT_CONFIG: !Sub "${StackName}-QuotaWardenAccountConfig"
+          TABLE_ASSESSMENTS: !Sub "${StackName}-QuotaWardenAssessments"
+          USAGE_INDEX_NAME: UsageIndex
+          QUEUE_URL: !Ref QuotaWardenQuotaCollection
+          QW_FAKE_AWS: !If [LoadTestFakeAwsOn, "1", "0"]
+      Tags:
+        - Key: Project
+          Value: !Ref StackName
+
+  # ===========================================================================
+  # SQS Event Source Mapping — Triggers Lambda from Queue
+  # ===========================================================================
+
+  QuotaCollectorEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Condition: EventSourceMappingEnabled
+    Properties:
+      EventSourceArn: !GetAtt QuotaWardenQuotaCollection.Arn
+      FunctionName: !Ref QuotaWardenQuotaCollector
+      BatchSize: 1
+      ScalingConfig:
+        MaximumConcurrency: !Ref MaximumConcurrency
+      Enabled: true
+
+Outputs:
+  QueueUrl:
+    Description: SQS queue URL — set as ECS environment variable SQS_QUEUE_URL
+    Value: !Ref QuotaWardenQuotaCollection
+    Export:
+      Name: !Sub "${AWS::StackName}-QueueUrl"
+
+  QueueArn:
+    Description: SQS queue ARN
+    Value: !GetAtt QuotaWardenQuotaCollection.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-QueueArn"
+
+  LambdaFunctionArn:
+    Description: Lambda worker function ARN
+    Value: !GetAtt QuotaWardenQuotaCollector.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-LambdaFunctionArn"
+
+  DLQUrl:
+    Description: Dead letter queue URL for inspection and redrive
+    Value: !Ref QuotaWardenQuotaCollectionDLQ
+
+  DLQArn:
+    Description: Dead letter queue ARN
+    Value: !GetAtt QuotaWardenQuotaCollectionDLQ.Arn
+
+  DLQAlertTopicArn:
+    Description: SNS topic ARN for DLQ alert notifications
+    Value: !Ref QuotaCollectorDLQAlertTopic
+
+  LambdaRoleArn:
+    Description: IAM role ARN used by the Lambda worker
+    Value: !GetAtt QuotaWardenQuotaCollectorRole.Arn

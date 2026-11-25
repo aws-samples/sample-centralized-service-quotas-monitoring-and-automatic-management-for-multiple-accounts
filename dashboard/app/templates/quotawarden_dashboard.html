@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="en" data-root="{{ request.script_root }}">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>QuotaWarden</title>
+    <link rel="icon" type="image/svg+xml" href="{{ request.script_root }}/static/favicon.svg">
+    <link rel="stylesheet" href="{{ request.script_root }}/static/quotawarden.css">
+</head>
+<body>
+<div class="app">
+<aside class="side">
+ <div class="brand"><img class="logo" src="{{ request.script_root }}/static/favicon.svg" alt="QuotaWarden" width="32" height="32"><div><b>QuotaWarden</b><small>Service quota dashboard</small></div></div>
+ <button class="nav on" data-page="overview"><span class="em">◎</span>Overview</button>
+ <div class="sec">Customers</div>
+ <button class="nav" data-page="accounts"><span class="em">▦</span>Accounts<span class="cnt" id="navAcc"></span></button>
+ <div class="sec">Quotas</div>
+ <button class="nav" data-page="quotas"><span class="em">▤</span>Quota utilization<span class="cnt" id="navCrit"></span></button>
+ <button class="nav" data-page="coverage"><span class="em">◫</span>Scan coverage<span class="cnt" id="navCov"></span></button>
+ <div class="sec">Activity</div>
+ <button class="nav" data-page="events"><span class="em">⚑</span>Health events<span class="cnt" id="navEv"></span></button>
+ <button class="nav" data-page="records"><span class="em">☰</span>Quota records<span class="cnt" id="navRec"></span></button>
+ <div class="grow"></div>
+ <button class="nav" data-page="notifications"><span class="em">✉</span>Notifications</button>
+ <button class="nav" id="themeBtn"><span class="em">◐</span><span id="themeLbl">Light mode</span></button>
+ <div class="me"><div class="av" id="avatar">QW</div><div><b id="userName">Signed in</b><div><a class="link" href="{{ request.script_root }}/auth/logout">Sign out</a></div></div></div>
+</aside>
+
+<main>
+ <div class="top">
+  <button class="btn sm back" id="backBtn" title="Back to the previous page (or press Esc)">← Back</button>
+  <span class="crumb"><button class="home" id="crumbHome" data-go="overview">Overview</button><span class="sepr" id="crumbSep">›</span><span id="crumb"></span></span>
+  <span class="ctx" id="ctx"><span id="ctxTxt"></span><button id="ctxClear" title="Clear this filter">×</button></span>
+  <div class="cbo" id="accPick">
+   <input class="search cbo-in" id="accInput" type="text" placeholder="All accounts" autocomplete="off" spellcheck="false"
+    role="combobox" aria-expanded="false" aria-controls="accList" aria-autocomplete="list"
+    aria-label="Account filter: search by name, account ID or customer. Press / to focus." title="Show one account on every page (press /)">
+   <div class="cbo-list" id="accList" role="listbox" aria-label="Accounts" hidden></div>
+   <div class="cbo-status" id="accStatus" aria-live="polite"></div>
+  </div>
+  <select class="sel" id="fAccount" hidden aria-hidden="true" tabindex="-1"><option value="">All accounts</option></select>
+  <select class="sel" id="fRegion" title="Show one region on every page"><option value="">All regions</option></select>
+  <div class="sp"></div>
+  <input class="search" id="gSearch" placeholder="Search accounts and quotas…">
+  <span class="fresh" id="freshWrap"><i id="freshDot"></i><span id="fresh">Loading…</span></span>
+  <button class="btn pri" id="collectBtn" data-admin title="Collect quotas for every account now">Collect Now</button>
+  <div class="ddw"><button class="btn" data-menu="moreMenu">More ▾</button>
+   <div class="menu" id="moreMenu">
+    <button data-action="refresh">↻ Refresh dashboard</button>
+    <button data-action="export" data-v="quotas">⤓ Quotas (CSV)</button>
+    <button data-action="export" data-v="records">⤓ Quota records (CSV)</button>
+    <button data-action="export" data-v="accounts">⤓ Accounts (CSV)</button>
+    <div class="hr"></div>
+    <button data-go="notifications">✉ Notification settings</button>
+   </div></div>
+ </div>
+ <div class="viewer-note" id="viewerNote" hidden><b>Read-only access.</b> You are signed in as a viewer, so actions that change accounts are turned off. An admin can add you to the QuotaWardenAdmins group.</div>
+
+ <!-- OVERVIEW -->
+ <section class="page on" id="p-overview">
+  <div class="head"><div><h1>Overview</h1><p id="ovSub">Loading…</p></div></div>
+  <div class="banner" id="modeBanner" style="display:none"><span>🛈</span><div id="modeText"></div></div>
+  <div class="grid4 grid5">
+   <button class="kpi" data-go="accounts"><div class="t">Accounts <span class="tip" title="Every account QuotaWarden collects: the accounts registered in the direct account map.">i</span></div><div class="v" id="kAcc">–</div><div class="f" id="kAccF"></div><div class="bar" id="kAccB"></div></button>
+   <button class="kpi alert" data-go="quotas" data-util="warning"><div class="t"><span class="dot" style="background:var(--crit)"></span>Needs attention <span class="tip" title="Quotas at Critical or Warning by their 7-day peak usage.">i</span></div><div class="v" id="kAtt" style="color:var(--crit)">–</div><div class="f" id="kAttF"></div><div class="bar" id="kAttB"></div></button>
+   <button class="kpi" data-go="accounts"><div class="t">Healthy accounts <span class="tip" title="Accounts with no quota event that needs action (and, in notify modes, AM enabled and compliant).">i</span></div><div class="v" id="kHealthy">–</div><div class="f" id="kHealthyF"></div><div class="bar" id="kHealthyB"></div></button>
+   <button class="kpi" data-go="records" data-rec="happy_path_resolved"><div class="t">Happy path <span class="tip" title="Quota events where AWS raised the limit itself (Automatic Management in Notify and adjust). Nothing to do.">i</span></div><div class="v" id="kHappy">–</div><div class="f" id="kHappyF"></div><div class="bar" id="kHappyB"></div></button>
+ <button class="kpi" data-go="records" data-rec="unhappy_path_alert"><div class="t">Unhappy path <span class="tip" title="Quota events that need a manual increase request: AWS did not raise the limit on its own.">i</span></div><div class="v" id="kUnhappy">–</div><div class="f" id="kUnhappyF"></div><div class="bar" id="kUnhappyB"></div></button>
+  </div>
+  <div class="grid2">
+   <div class="card pnl"><h3>Needs attention <span class="s2">closest to the limit first · click for details</span>
+    <select class="sel ml" id="attSort"><option value="util">Sort: utilization</option><option value="breach">Sort: days to breach</option></select></h3>
+    <div id="attList"><div class="loading">Loading…</div></div>
+    <div class="foot"><button class="link" data-go="quotas" data-util="warning">See all at-risk quotas ›</button></div>
+   </div>
+   <div class="card pnl"><h3>Utilization levels <span class="s2" id="lvlTotal"></span></h3><div id="lvlList"><div class="loading">Loading…</div></div>
+    <div class="foot" id="covFoot"></div></div>
+  </div>
+  <div class="grid2">
+   <div class="card pnl"><h3>Things to check</h3><div id="checks"><div class="loading">Loading…</div></div></div>
+   <div class="card pnl"><h3>Latest Health events <span class="s2">Service Quotas only</span></h3><div id="ovEvents"><div class="loading">Loading…</div></div>
+    <div class="foot"><button class="link" data-go="events">All events ›</button></div></div>
+  </div>
+ </section>
+
+ <!-- ACCOUNTS -->
+ <section class="page" id="p-accounts">
+  <div class="head"><div><h1>Accounts</h1><p>Click an account to see its regions, Automatic Management coverage and scan results.</p></div></div>
+  <div class="seg-bar">
+   <div class="seg" id="aSeg"></div>
+   <span class="hint" id="aSelInfo"></span>
+   <button class="btn ml" id="bulkBtn" data-admin data-action="bulk" title="Run one action on many accounts">Bulk action…</button>
+  </div>
+  <div class="card at">
+   <div class="at-h acc-g"><span><input type="checkbox" id="selAll" data-admin title="Select every loaded account" aria-label="Select every loaded account"></span><span></span><span>Account</span><span>Automatic Management</span><span>Quotas at risk</span><span>Status</span><span></span></div>
+   <div id="custList"><div class="loading">Loading…</div></div>
+   <div class="lf" id="aCount"></div>
+  </div>
+ </section>
+
+ <!-- QUOTAS -->
+ <section class="page" id="p-quotas">
+  <div class="head"><div><h1>Quota utilization</h1><p>Every collected quota by its 7-day peak usage. Click a quota for its details and the suggested limit.</p></div></div>
+  <div class="seg-bar">
+   <div class="seg" id="qSeg"></div>
+   <select class="sel" id="qService"><option value="">Service: all</option></select>
+   <select class="sel" id="qUtil" title="Utilization level">
+    <option value="">All levels</option><option value="critical">Critical</option><option value="warning">Warning or Critical</option><option value="warning_only">Warning only</option>
+    <option value="watch">Watch</option><option value="ok">OK</option></select>
+   <input class="search ml" id="qSearch" placeholder="Search quota, service or account…" style="width:260px">
+  </div>
+  <div class="card at">
+   <div class="lh q-g"><span></span><span>Quota</span><span>Utilization</span><span>Trend and advice</span><span></span></div>
+   <div id="qRows"><div class="loading">Loading…</div></div>
+   <div class="lf" id="qCount"></div>
+  </div>
+ </section>
+
+ <!-- COVERAGE -->
+ <section class="page" id="p-coverage">
+  <div class="head"><div><h1>Scan coverage</h1><p>What the last collection actually covered, so a partial scan isn't read as "no risk".</p></div></div>
+  <div id="covNotices"></div>
+  <div class="grid4" id="covHead"></div>
+  <div class="seg-bar"><div class="seg" id="cSeg"></div></div>
+  <div class="card at">
+   <div class="lh cg-g"><span></span><span>Account</span><span>Regions scanned</span><span>Problems</span><span></span></div>
+   <div id="cRows"><div class="loading">Loading…</div></div>
+   <div class="pager" id="cMore"></div>
+  </div>
+ </section>
+
+ <!-- EVENTS -->
+ <section class="page" id="p-events">
+  <div class="head"><div><h1>Health events</h1><p>AWS Health events about Service Quotas. Accounts need Business or Enterprise support to receive them.</p></div></div>
+  <div class="seg-bar"><div class="seg" id="eSeg"></div></div>
+  <div class="card at">
+   <div class="lh e-g"><span></span><span>Event</span><span>Account</span><span>When</span></div>
+   <div id="eRows"><div class="loading">Loading…</div></div>
+   <div class="lf" id="eCount"></div>
+  </div>
+ </section>
+
+ <!-- RECORDS -->
+ <section class="page" id="p-records">
+  <div class="head"><div><h1>Quota records</h1><p>Each quota event QuotaWarden handled, what happened, and who was notified.</p></div>
+   <button class="btn ml" data-action="export" data-v="records">⤓ Export CSV</button></div>
+  <div class="seg-bar"><div class="seg" id="rSeg"></div></div>
+  <div class="card at">
+   <div class="lh r-g"><span></span><span>Quota</span><span>Outcome</span><span>Notifications</span><span>When</span></div>
+   <div id="rRows"><div class="loading">Loading…</div></div>
+   <div class="lf" id="rCount"></div>
+  </div>
+ </section>
+
+ <!-- NOTIFICATIONS -->
+ <section class="page" id="p-notifications">
+  <div class="head"><div><h1>Notifications</h1><p>Who is told about alerts and Health events. Email subscribers must click the link AWS sends.</p></div></div>
+  <div class="grid2" style="grid-template-columns:1fr 1.4fr">
+   <div class="card pnl"><h3>Add a subscriber</h3>
+    <div class="field"><label>What to receive</label><div class="seg sm" id="nTopicSeg"><button class="on" data-v="alerts">Alerts (action required)</button><button data-v="health">Health events</button></div></div>
+    <div class="field"><label>How</label><div class="seg sm" id="nProtoSeg"><button class="on" data-v="email">Email</button><button data-v="https">HTTPS webhook</button><button data-v="sms">SMS</button></div></div>
+    <div class="field"><label>Address</label><input class="search" id="nEnd" placeholder="name@example.com" style="width:100%"></div>
+    <button class="btn pri" id="nAdd" data-admin>Subscribe</button>
+    <p class="hint" style="margin-top:12px">Slack and Jira are set in the deployment parameters, not here.</p>
+   </div>
+   <div class="card at"><div id="nList"><div class="loading">Loading…</div></div></div>
+  </div>
+ </section>
+</main>
+</div>
+
+<div class="scrim" id="scrim"></div>
+<aside class="drawer" id="drawer"></aside>
+<div class="dialog" id="dialog"><h3 id="dTitle"></h3><p id="dText"></p><div class="row" style="justify-content:flex-end;margin:0"><button class="btn" id="dNo">Cancel</button><button class="btn pri" id="dYes">Confirm</button></div></div>
+<div class="dialog" id="renameDlg"><h3 id="rnTitle">Rename</h3><p class="hint" id="rnHint">Leave empty to use the default name.</p><input class="search" id="rnInput" style="width:100%;margin-bottom:14px" maxlength="100"><div class="row" style="justify-content:flex-end;margin:0"><button class="btn" id="rnNo">Cancel</button><button class="btn pri" id="rnYes">Save</button></div></div>
+<div class="dialog wide" id="bulkDlg" role="dialog" aria-modal="true" aria-labelledby="bkTitle">
+ <h3 id="bkTitle">Bulk action</h3>
+ <p class="hint">Requests go to the scheduler, which applies them in the customer accounts and reports each result here.</p>
+ <div class="field"><label for="bkAction">Action</label>
+  <select class="sel" id="bkAction">
+   <option value="enable">Enable Automatic Management</option>
+   <option value="disable">Disable Automatic Management</option>
+   <option value="enforce">Enforce Automatic Management</option>
+   <option value="set_mode">Set QuotaWarden mode</option>
+   <option value="collect_now">Collect now</option>
+   <option value="pause">Pause collection</option>
+   <option value="resume">Resume collection</option>
+  </select></div>
+ <div class="field" id="bkModeF"><label for="bkMode">Mode</label><select class="sel" id="bkMode"></select></div>
+ <div class="field"><label>Accounts</label><div id="bkScope"></div></div>
+ <div class="field" id="bkRegF"><label>Regions</label><div class="chips3" id="bkRegions"></div></div>
+ <div class="bk-out" id="bkOut" aria-live="polite"></div>
+ <div class="bk-prog" id="bkProg" hidden><div class="track"><i id="bkBar"></i></div><div class="hint" id="bkProgTxt"></div></div>
+ <div class="row" style="justify-content:flex-end;margin:12px 0 0"><button class="btn" id="bkNo">Close</button><button class="btn" id="bkDry">Dry run</button><button class="btn pri" id="bkYes" disabled>Confirm</button></div>
+</div>
+<div class="toasts" id="toasts"></div>
+<script src="{{ request.script_root }}/static/qw_components.js"></script>
+<script src="{{ request.script_root }}/static/quotawarden.js"></script>
+</body>
+</html>

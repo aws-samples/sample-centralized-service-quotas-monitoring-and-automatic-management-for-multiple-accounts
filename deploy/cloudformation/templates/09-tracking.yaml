@@ -1,0 +1,11 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  QuotaWarden — deployment tracking (uksb-8hl48rcn3c)(tag:public).
+  Contains no resources that cost money or grant access.
+# The only template with the tracking code. deploy.sh creates this
+# stack once per installation and never
+# updates it, so each installation is counted once. Opt out with
+# "AdoptionTracking": "false" in the parameters file, or delete the stack.
+Resources:
+  TrackingHandle:
+    Type: AWS::CloudFormation::WaitConditionHandle

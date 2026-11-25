@@ -1,0 +1,33 @@
+# Runtime dependencies only (the container image installs this file).
+# Test tools live in requirements-dev.txt.
+flask==3.1.3
+flask-cors==6.0.2
+python-dotenv==1.2.2
+boto3==1.43.4
+botocore==1.43.4
+requests==2.33.1
+PyJWT[crypto]==2.15.1
+itsdangerous==2.2.0
+gunicorn==23.0.0
+
+# transitive (generated)
+# Refresh: put the direct pins above in a temp .in file and run
+#   uv pip compile <file>.in --python-version 3.12 \
+#     --python-platform x86_64-unknown-linux-gnu --no-header --no-annotate
+blinker==1.9.0
+certifi==2026.10.23
+cffi==2.1.1
+charset-normalizer==3.5.2
+click==8.5.1
+cryptography==50.0.2
+idna==3.20
+jinja2==3.1.6
+jmespath==1.1.0
+markupsafe==3.0.4
+packaging==26.3
+pycparser==3.12
+python-dateutil==2.9.0.post0
+s3transfer==0.17.1
+six==1.17.0
+urllib3==2.8.0
+werkzeug==3.1.9

@@ -1,0 +1,1000 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  QuotaWarden - Monitoring. Alarms that the other stacks do not already
+  create (Lambda errors and throttles, SQS message age, skipped dispatches,
+  long collection cycles, DynamoDB throttles, API Gateway 5xx and p95
+  latency, web function errors, throttles and p95 duration, authorizer
+  throttles and errors, the scheduler
+  service below its desired count) and one CloudWatch dashboard that also
+  shows the existing alarms (no-successful-cycle-26h, collection-cycle-failed,
+  notification-delivery-failed, quota-collector-dlq-depth). Every alarm
+  notifies the alerts SNS topic.
+
+Parameters:
+  StackName:
+    Type: String
+    Default: quotawarden
+    MinLength: 3
+    MaxLength: 50
+    AllowedPattern: "^[a-z][a-z0-9-]*$"
+    Description: Name prefix used by the other QuotaWarden stacks.
+
+  AlertsTopicArn:
+    Type: String
+    AllowedPattern: "^arn:aws[a-z-]*:sns:.+"
+    ConstraintDescription: Required. AlertsTopicArn output of the notifications stack.
+    Description: SNS topic that every alarm in this stack notifies.
+
+  MetricsNamespace:
+    Type: String
+    Default: QuotaWarden
+    Description: CloudWatch namespace of the embedded-metric-format (EMF) metrics the scheduler emits.
+
+  DispatchSkippedMetricName:
+    Type: String
+    Default: DispatchSkipped
+    Description: EMF metric (Count, dimension StackName) emitted once per skipped dispatch.
+
+  CycleDurationMetricName:
+    Type: String
+    Default: CycleDurationSeconds
+    Description: EMF metric (Seconds, dimension StackName) emitted once per scheduler cycle.
+
+  QueueAgeAlarmSeconds:
+    Type: Number
+    Default: 21600
+    MinValue: 300
+    Description: Alarm when the oldest collection message is older than this.
+
+  CycleDurationAlarmSeconds:
+    Type: Number
+    Default: 21600
+    MinValue: 60
+    Description: Alarm when one scheduler cycle takes longer than this.
+
+  Api5xxThreshold:
+    Type: Number
+    Default: 10
+    MinValue: 1
+    Description: Alarm when API Gateway 5xx responses in 5 minutes exceed this.
+  ApiP95LatencyMs:
+    Type: Number
+    Default: 5000
+    MinValue: 100
+    Description: Alarm when the API Gateway p95 latency (ms) is above this for 15 minutes.
+  WebErrorsThreshold:
+    Type: Number
+    Default: 5
+    MinValue: 0
+    Description: Alarm when web function errors in 15 minutes exceed this.
+  WebDurationP95Ms:
+    Type: Number
+    Default: 10000
+    MinValue: 100
+    Description: Alarm when the web function p95 duration (ms) is above this for 15 minutes.
+  LambdaErrorsThreshold:
+    Type: Number
+    Default: 5
+    MinValue: 0
+    Description: Alarm when collector errors in 15 minutes exceed this.
+
+  DynamoThrottleThreshold:
+    Type: Number
+    Default: 10
+    MinValue: 0
+    Description: Alarm when read plus write throttle events on a table exceed this in 3 consecutive 5-minute periods.
+
+Resources:
+
+  # ===========================================================================
+  # Quota collector Lambda and its queue
+  # ===========================================================================
+  CollectorErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${StackName}-collector-errors"
+      AlarmDescription: The quota collector Lambda reported more errors than LambdaErrorsThreshold in 15 minutes.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Sub "${StackName}-QuotaCollector"
+      Statistic: Sum
+      Period: 900
+      EvaluationPeriods: 1
+      Threshold: !Ref LambdaErrorsThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopicArn]
+
+  CollectorThrottlesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${StackName}-collector-throttles"
+      AlarmDescription: The quota collector Lambda was throttled (reserved concurrency or account limit).
+      Namespace: AWS/Lambda
+      MetricName: Throttles
+      Dimensions:
+        - Name: FunctionName
+          Value: !Sub "${StackName}-QuotaCollector"
+      Statistic: Sum
+      Period: 900
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopicArn]
+
+  CollectionQueueAgeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${StackName}-collection-queue-age"
+      AlarmDescription: The oldest quota collection message is older than QueueAgeAlarmSeconds; collection is falling behind.
+      Namespace: AWS/SQS
+      MetricName: ApproximateAgeOfOldestMessage
+      Dimensions:
+        - Name: QueueName
+          Value: !Sub "${StackName}-QuotaCollection"
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: !Ref QueueAgeAlarmSeconds
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopicArn]
+
+  # ===========================================================================
+  # Scheduler EMF metrics
+  # ===========================================================================
+  DispatchSkippedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${StackName}-dispatch-skipped"
+      AlarmDescription: The scheduler skipped dispatches in each of the last 3 hours.
+      Namespace: !Ref MetricsNamespace
+      MetricName: !Ref DispatchSkippedMetricName
+      Dimensions:
+        - Name: StackName
+          Value: !Ref StackName
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopicArn]
+
+  CycleDurationAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${StackName}-cycle-duration"
+      AlarmDescription: A scheduler cycle took longer than CycleDurationAlarmSeconds.
+      Namespace: !Ref MetricsNamespace
+      MetricName: !Ref CycleDurationMetricName
+      Dimensions:
+        - Name: StackName
+          Value: !Ref StackName
+      Statistic: Maximum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: !Ref CycleDurationAlarmSeconds
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopicArn]
+
+  # ===========================================================================
+  # DynamoDB throttles (read + write) per table
+  # ===========================================================================
+
+  DynamoThrottlesAccountsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${StackName}-ddb-throttles-accounts"
+      AlarmDescription: DynamoDB read plus write throttle events on the Accounts table stayed above DynamoThrottleThreshold for 15 minutes.
+      Metrics:
+        - Id: total
+          Expression: FILL(r, 0) + FILL(w, 0)
+          Label: Throttle events
+          ReturnData: true
+        - Id: r
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: ReadThrottleEvents
+              Dimensions:
+                  - Name: TableName
+                    Value: !Sub "${StackName}-Accounts"
+            Period: 300
+            Stat: Sum
+        - Id: w
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: WriteThrottleEvents
+              Dimensions:
+                  - Name: TableName
+                    Value: !Sub "${StackName}-Accounts"
+            Period: 300
+            Stat: Sum
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: !Ref DynamoThrottleThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopicArn]
+
+  DynamoThrottlesServiceQuotasAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${StackName}-ddb-throttles-servicequotas"
+      AlarmDescription: DynamoDB read plus write throttle events on the ServiceQuotas table stayed above DynamoThrottleThreshold for 15 minutes.
+      Metrics:
+        - Id: total
+          Expression: FILL(r, 0) + FILL(w, 0)
+          Label: Throttle events
+          ReturnData: true
+        - Id: r
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: ReadThrottleEvents
+              Dimensions:
+                  - Name: TableName
+                    Value: !Sub "${StackName}-ServiceQuotas"
+            Period: 300
+            Stat: Sum
+        - Id: w
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: WriteThrottleEvents
+              Dimensions:
+                  - Name: TableName
+                    Value: !Sub "${StackName}-ServiceQuotas"
+            Period: 300
+            Stat: Sum
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: !Ref DynamoThrottleThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopicArn]
+
+  DynamoThrottlesSummariesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${StackName}-ddb-throttles-summaries"
+      AlarmDescription: DynamoDB read plus write throttle events on the Summaries table stayed above DynamoThrottleThreshold for 15 minutes.
+      Metrics:
+        - Id: total
+          Expression: FILL(r, 0) + FILL(w, 0)
+          Label: Throttle events
+          ReturnData: true
+        - Id: r
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: ReadThrottleEvents
+              Dimensions:
+                  - Name: TableName
+                    Value: !Sub "${StackName}-Summaries"
+            Period: 300
+            Stat: Sum
+        - Id: w
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: WriteThrottleEvents
+              Dimensions:
+                  - Name: TableName
+                    Value: !Sub "${StackName}-Summaries"
+            Period: 300
+            Stat: Sum
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: !Ref DynamoThrottleThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopicArn]
+
+  DynamoThrottlesAmRequestsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${StackName}-ddb-throttles-amrequests"
+      AlarmDescription: DynamoDB read plus write throttle events on the AmRequests table stayed above DynamoThrottleThreshold for 15 minutes.
+      Metrics:
+        - Id: total
+          Expression: FILL(r, 0) + FILL(w, 0)
+          Label: Throttle events
+          ReturnData: true
+        - Id: r
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: ReadThrottleEvents
+              Dimensions:
+                  - Name: TableName
+                    Value: !Sub "${StackName}-AmRequests"
+            Period: 300
+            Stat: Sum
+        - Id: w
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: WriteThrottleEvents
+              Dimensions:
+                  - Name: TableName
+                    Value: !Sub "${StackName}-AmRequests"
+            Period: 300
+            Stat: Sum
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: !Ref DynamoThrottleThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopicArn]
+
+  DynamoThrottlesOutboxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${StackName}-ddb-throttles-outbox"
+      AlarmDescription: DynamoDB read plus write throttle events on the Outbox table stayed above DynamoThrottleThreshold for 15 minutes.
+      Metrics:
+        - Id: total
+          Expression: FILL(r, 0) + FILL(w, 0)
+          Label: Throttle events
+          ReturnData: true
+        - Id: r
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: ReadThrottleEvents
+              Dimensions:
+                  - Name: TableName
+                    Value: !Sub "${StackName}-Outbox"
+            Period: 300
+            Stat: Sum
+        - Id: w
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: WriteThrottleEvents
+              Dimensions:
+                  - Name: TableName
+                    Value: !Sub "${StackName}-Outbox"
+            Period: 300
+            Stat: Sum
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: !Ref DynamoThrottleThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopicArn]
+
+  DynamoThrottlesSessionsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${StackName}-ddb-throttles-sessions"
+      AlarmDescription: DynamoDB read plus write throttle events on the Sessions table stayed above DynamoThrottleThreshold for 15 minutes.
+      Metrics:
+        - Id: total
+          Expression: FILL(r, 0) + FILL(w, 0)
+          Label: Throttle events
+          ReturnData: true
+        - Id: r
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: ReadThrottleEvents
+              Dimensions:
+                  - Name: TableName
+                    Value: !Sub "${StackName}-Sessions"
+            Period: 300
+            Stat: Sum
+        - Id: w
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: WriteThrottleEvents
+              Dimensions:
+                  - Name: TableName
+                    Value: !Sub "${StackName}-Sessions"
+            Period: 300
+            Stat: Sum
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: !Ref DynamoThrottleThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopicArn]
+
+  DynamoThrottlesQuotaWardenRecordsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${StackName}-ddb-throttles-quotawardenrecords"
+      AlarmDescription: DynamoDB read plus write throttle events on the QuotaWardenRecords table stayed above DynamoThrottleThreshold for 15 minutes.
+      Metrics:
+        - Id: total
+          Expression: FILL(r, 0) + FILL(w, 0)
+          Label: Throttle events
+          ReturnData: true
+        - Id: r
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: ReadThrottleEvents
+              Dimensions:
+                  - Name: TableName
+                    Value: !Sub "${StackName}-QuotaWardenRecords"
+            Period: 300
+            Stat: Sum
+        - Id: w
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: WriteThrottleEvents
+              Dimensions:
+                  - Name: TableName
+                    Value: !Sub "${StackName}-QuotaWardenRecords"
+            Period: 300
+            Stat: Sum
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: !Ref DynamoThrottleThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopicArn]
+
+  DynamoThrottlesQuotaWardenAccountConfigAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${StackName}-ddb-throttles-quotawardenaccountconfig"
+      AlarmDescription: DynamoDB read plus write throttle events on the QuotaWardenAccountConfig table stayed above DynamoThrottleThreshold for 15 minutes.
+      Metrics:
+        - Id: total
+          Expression: FILL(r, 0) + FILL(w, 0)
+          Label: Throttle events
+          ReturnData: true
+        - Id: r
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: ReadThrottleEvents
+              Dimensions:
+                  - Name: TableName
+                    Value: !Sub "${StackName}-QuotaWardenAccountConfig"
+            Period: 300
+            Stat: Sum
+        - Id: w
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: WriteThrottleEvents
+              Dimensions:
+                  - Name: TableName
+                    Value: !Sub "${StackName}-QuotaWardenAccountConfig"
+            Period: 300
+            Stat: Sum
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: !Ref DynamoThrottleThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopicArn]
+
+  DynamoThrottlesQuotaWardenRegionConfigAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${StackName}-ddb-throttles-quotawardenregionconfig"
+      AlarmDescription: DynamoDB read plus write throttle events on the QuotaWardenRegionConfig table stayed above DynamoThrottleThreshold for 15 minutes.
+      Metrics:
+        - Id: total
+          Expression: FILL(r, 0) + FILL(w, 0)
+          Label: Throttle events
+          ReturnData: true
+        - Id: r
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: ReadThrottleEvents
+              Dimensions:
+                  - Name: TableName
+                    Value: !Sub "${StackName}-QuotaWardenRegionConfig"
+            Period: 300
+            Stat: Sum
+        - Id: w
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: WriteThrottleEvents
+              Dimensions:
+                  - Name: TableName
+                    Value: !Sub "${StackName}-QuotaWardenRegionConfig"
+            Period: 300
+            Stat: Sum
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: !Ref DynamoThrottleThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopicArn]
+
+  DynamoThrottlesHealthEventsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${StackName}-ddb-throttles-healthevents"
+      AlarmDescription: DynamoDB read plus write throttle events on the HealthEvents table stayed above DynamoThrottleThreshold for 15 minutes.
+      Metrics:
+        - Id: total
+          Expression: FILL(r, 0) + FILL(w, 0)
+          Label: Throttle events
+          ReturnData: true
+        - Id: r
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: ReadThrottleEvents
+              Dimensions:
+                  - Name: TableName
+                    Value: !Sub "${StackName}-HealthEvents"
+            Period: 300
+            Stat: Sum
+        - Id: w
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: WriteThrottleEvents
+              Dimensions:
+                  - Name: TableName
+                    Value: !Sub "${StackName}-HealthEvents"
+            Period: 300
+            Stat: Sum
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: !Ref DynamoThrottleThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopicArn]
+
+  DynamoThrottlesUsageIndexAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${StackName}-ddb-throttles-servicequotas-usageindex"
+      AlarmDescription: DynamoDB throttle events on the ServiceQuotas UsageIndex GSI stayed above DynamoThrottleThreshold for 15 minutes (GSI throttling also throttles table writes).
+      Metrics:
+        - Id: total
+          Expression: FILL(r, 0) + FILL(w, 0)
+          Label: Throttle events
+          ReturnData: true
+        - Id: r
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: ReadThrottleEvents
+              Dimensions:
+                  - Name: TableName
+                    Value: !Sub "${StackName}-ServiceQuotas"
+                  - Name: GlobalSecondaryIndexName
+                    Value: UsageIndex
+            Period: 300
+            Stat: Sum
+        - Id: w
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: WriteThrottleEvents
+              Dimensions:
+                  - Name: TableName
+                    Value: !Sub "${StackName}-ServiceQuotas"
+                  - Name: GlobalSecondaryIndexName
+                    Value: UsageIndex
+            Period: 300
+            Stat: Sum
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: !Ref DynamoThrottleThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopicArn]
+
+  DynamoThrottlesAccountUsageIndexAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${StackName}-ddb-throttles-servicequotas-accountusageindex"
+      AlarmDescription: DynamoDB throttle events on the ServiceQuotas AccountUsageIndex GSI stayed above DynamoThrottleThreshold for 15 minutes (GSI throttling also throttles table writes).
+      Metrics:
+        - Id: total
+          Expression: FILL(r, 0) + FILL(w, 0)
+          Label: Throttle events
+          ReturnData: true
+        - Id: r
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: ReadThrottleEvents
+              Dimensions:
+                  - Name: TableName
+                    Value: !Sub "${StackName}-ServiceQuotas"
+                  - Name: GlobalSecondaryIndexName
+                    Value: AccountUsageIndex
+            Period: 300
+            Stat: Sum
+        - Id: w
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: WriteThrottleEvents
+              Dimensions:
+                  - Name: TableName
+                    Value: !Sub "${StackName}-ServiceQuotas"
+                  - Name: GlobalSecondaryIndexName
+                    Value: AccountUsageIndex
+            Period: 300
+            Stat: Sum
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: !Ref DynamoThrottleThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopicArn]
+
+
+  # ===========================================================================
+  # Web tier: API Gateway stage and the web Lambda function
+  # ===========================================================================
+  ApiGateway5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${StackName}-api-5xx"
+      AlarmDescription: API Gateway 5xx responses of the dashboard in 5 minutes exceeded Api5xxThreshold.
+      Namespace: AWS/ApiGateway
+      MetricName: 5XXError
+      Dimensions:
+        - Name: ApiName
+          Value: !Sub "${StackName}-dashboard"
+        - Name: Stage
+          Value: prod
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref Api5xxThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopicArn]
+  ApiLatencyP95Alarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${StackName}-api-latency-p95"
+      AlarmDescription: API Gateway p95 latency of the dashboard stayed above ApiP95LatencyMs for 15 minutes.
+      Namespace: AWS/ApiGateway
+      MetricName: Latency
+      Dimensions:
+        - Name: ApiName
+          Value: !Sub "${StackName}-dashboard"
+        - Name: Stage
+          Value: prod
+      ExtendedStatistic: p95
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: !Ref ApiP95LatencyMs
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopicArn]
+  WebErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${StackName}-web-errors"
+      AlarmDescription: Web function invocation errors in 15 minutes exceeded WebErrorsThreshold.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Sub "${StackName}-web"
+      Statistic: Sum
+      Period: 900
+      EvaluationPeriods: 1
+      Threshold: !Ref WebErrorsThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopicArn]
+  WebThrottlesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${StackName}-web-throttles"
+      AlarmDescription: The web function was throttled (account or Region concurrency limit) in the last 15 minutes.
+      Namespace: AWS/Lambda
+      MetricName: Throttles
+      Dimensions:
+        - Name: FunctionName
+          Value: !Sub "${StackName}-web"
+      Statistic: Sum
+      Period: 900
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopicArn]
+  # The authorizer's throttles and errors reach clients as 429 (gateway
+  # responses in 04-service.yaml), so the API 5xx alarm does not see them.
+  WebAuthorizerThrottlesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${StackName}-web-authorizer-throttles"
+      AlarmDescription: >-
+        The API Gateway authorizer function was throttled in the last 15
+        minutes (clients got 429). Raise WebAuthorizerReservedConcurrency or
+        lower ApiThrottleBurstLimit.
+      Namespace: AWS/Lambda
+      MetricName: Throttles
+      Dimensions:
+        - Name: FunctionName
+          Value: !Sub "${StackName}-web-authorizer"
+      Statistic: Sum
+      Period: 900
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopicArn]
+  WebAuthorizerErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${StackName}-web-authorizer-errors"
+      AlarmDescription: >-
+        The API Gateway authorizer function failed in the last 15 minutes
+        (clients got 429). Check its log group.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Sub "${StackName}-web-authorizer"
+      Statistic: Sum
+      Period: 900
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopicArn]
+  WebDurationP95Alarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${StackName}-web-duration-p95"
+      AlarmDescription: Web function p95 duration stayed above WebDurationP95Ms for 15 minutes.
+      Namespace: AWS/Lambda
+      MetricName: Duration
+      Dimensions:
+        - Name: FunctionName
+          Value: !Sub "${StackName}-web"
+      ExtendedStatistic: p95
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: !Ref WebDurationP95Ms
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopicArn]
+  # ===========================================================================
+  # Scheduler ECS service below its desired task count (Container Insights)
+  # ===========================================================================
+  SchedulerBelowDesiredAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${StackName}-scheduler-below-desired"
+      AlarmDescription: The scheduler service ran fewer tasks than desired in 2 of the last 3 five-minute periods.
+      Metrics:
+        - Id: missing
+          Expression: FILL(d, 0) - FILL(r, 0)
+          Label: Desired minus running tasks
+          ReturnData: true
+        - Id: d
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: ECS/ContainerInsights
+              MetricName: DesiredTaskCount
+              Dimensions:
+                - Name: ClusterName
+                  Value: !Sub "${StackName}-cluster"
+                - Name: ServiceName
+                  Value: !Sub "${StackName}-scheduler"
+            Period: 300
+            Stat: Average
+        - Id: r
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: ECS/ContainerInsights
+              MetricName: RunningTaskCount
+              Dimensions:
+                - Name: ClusterName
+                  Value: !Sub "${StackName}-cluster"
+                - Name: ServiceName
+                  Value: !Sub "${StackName}-scheduler"
+            Period: 300
+            Stat: Average
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopicArn]
+
+
+  # ===========================================================================
+  # Operations dashboard
+  # ===========================================================================
+  OperationsDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub "${StackName}-operations"
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "alarm", "x": 0, "y": 0, "width": 24, "height": 6,
+              "properties": {
+                "title": "QuotaWarden alarms",
+                "alarms": [
+                "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${StackName}-no-successful-cycle-26h",
+                "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${StackName}-collection-cycle-failed",
+                "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${StackName}-notification-delivery-failed",
+                "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${StackName}-quota-collector-dlq-depth",
+                "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${StackName}-collector-errors",
+                "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${StackName}-collector-throttles",
+                "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${StackName}-collection-queue-age",
+                "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${StackName}-dispatch-skipped",
+                "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${StackName}-cycle-duration",
+                "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${StackName}-ddb-throttles-accounts",
+                "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${StackName}-ddb-throttles-servicequotas",
+                "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${StackName}-ddb-throttles-summaries",
+                "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${StackName}-ddb-throttles-amrequests",
+                "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${StackName}-ddb-throttles-outbox",
+                "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${StackName}-ddb-throttles-sessions",
+                "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${StackName}-ddb-throttles-quotawardenrecords",
+                "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${StackName}-ddb-throttles-quotawardenaccountconfig",
+                "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${StackName}-ddb-throttles-quotawardenregionconfig",
+                "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${StackName}-ddb-throttles-healthevents",
+                "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${StackName}-ddb-throttles-servicequotas-usageindex",
+                "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${StackName}-ddb-throttles-servicequotas-accountusageindex",
+                "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${StackName}-api-5xx",
+                "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${StackName}-api-latency-p95",
+                "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${StackName}-web-errors",
+                "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${StackName}-web-throttles",
+                "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${StackName}-web-authorizer-throttles",
+                "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${StackName}-web-authorizer-errors",
+                "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${StackName}-web-duration-p95",
+                "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${StackName}-scheduler-below-desired"
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 0, "y": 6, "width": 12, "height": 6,
+              "properties": {
+                "title": "Collector Lambda", "region": "${AWS::Region}", "view": "timeSeries", "stacked": false, "period": 300,
+                "metrics": [
+                  ["AWS/Lambda", "Invocations", "FunctionName", "${StackName}-QuotaCollector", {"stat": "Sum"}],
+                  ["AWS/Lambda", "Errors", "FunctionName", "${StackName}-QuotaCollector", {"stat": "Sum"}],
+                  ["AWS/Lambda", "Throttles", "FunctionName", "${StackName}-QuotaCollector", {"stat": "Sum"}],
+                  ["AWS/Lambda", "ConcurrentExecutions", "FunctionName", "${StackName}-QuotaCollector", {"stat": "Maximum"}],
+                  ["AWS/Lambda", "Duration", "FunctionName", "${StackName}-QuotaCollector", {"stat": "p95", "yAxis": "right"}]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 12, "y": 6, "width": 12, "height": 6,
+              "properties": {
+                "title": "Collection queue", "region": "${AWS::Region}", "view": "timeSeries", "stacked": false, "period": 300,
+                "metrics": [
+                  ["AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${StackName}-QuotaCollection", {"stat": "Maximum"}],
+                  ["AWS/SQS", "ApproximateNumberOfMessagesNotVisible", "QueueName", "${StackName}-QuotaCollection", {"stat": "Maximum"}],
+                  ["AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${StackName}-QuotaCollectionDLQ", {"stat": "Maximum", "label": "DLQ visible"}],
+                  ["AWS/SQS", "ApproximateAgeOfOldestMessage", "QueueName", "${StackName}-QuotaCollection", {"stat": "Maximum", "yAxis": "right"}]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 0, "y": 12, "width": 12, "height": 6,
+              "properties": {
+                "title": "Scheduler cycles", "region": "${AWS::Region}", "view": "timeSeries", "stacked": false, "period": 3600,
+                "metrics": [
+                  ["QuotaWarden/${StackName}", "CycleSucceeded", {"stat": "Sum"}],
+                  ["QuotaWarden/${StackName}", "CycleFailed", {"stat": "Sum"}],
+                  ["${MetricsNamespace}", "${DispatchSkippedMetricName}", "StackName", "${StackName}", {"stat": "Sum"}],
+                  ["${MetricsNamespace}", "${CycleDurationMetricName}", "StackName", "${StackName}", {"stat": "Maximum", "yAxis": "right"}]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 12, "y": 12, "width": 12, "height": 6,
+              "properties": {
+                "title": "DynamoDB throttle events", "region": "${AWS::Region}", "view": "timeSeries", "stacked": true, "period": 300,
+                "metrics": [
+                ["AWS/DynamoDB", "ReadThrottleEvents", "TableName", "${StackName}-Accounts", {"stat": "Sum"}],
+                ["AWS/DynamoDB", "WriteThrottleEvents", "TableName", "${StackName}-Accounts", {"stat": "Sum"}],
+                ["AWS/DynamoDB", "ReadThrottleEvents", "TableName", "${StackName}-ServiceQuotas", {"stat": "Sum"}],
+                ["AWS/DynamoDB", "WriteThrottleEvents", "TableName", "${StackName}-ServiceQuotas", {"stat": "Sum"}],
+                ["AWS/DynamoDB", "ReadThrottleEvents", "TableName", "${StackName}-Summaries", {"stat": "Sum"}],
+                ["AWS/DynamoDB", "WriteThrottleEvents", "TableName", "${StackName}-Summaries", {"stat": "Sum"}],
+                ["AWS/DynamoDB", "ReadThrottleEvents", "TableName", "${StackName}-AmRequests", {"stat": "Sum"}],
+                ["AWS/DynamoDB", "WriteThrottleEvents", "TableName", "${StackName}-AmRequests", {"stat": "Sum"}],
+                ["AWS/DynamoDB", "ReadThrottleEvents", "TableName", "${StackName}-Outbox", {"stat": "Sum"}],
+                ["AWS/DynamoDB", "WriteThrottleEvents", "TableName", "${StackName}-Outbox", {"stat": "Sum"}],
+                ["AWS/DynamoDB", "ReadThrottleEvents", "TableName", "${StackName}-Sessions", {"stat": "Sum"}],
+                ["AWS/DynamoDB", "WriteThrottleEvents", "TableName", "${StackName}-Sessions", {"stat": "Sum"}],
+                ["AWS/DynamoDB", "ReadThrottleEvents", "TableName", "${StackName}-QuotaWardenRecords", {"stat": "Sum"}],
+                ["AWS/DynamoDB", "WriteThrottleEvents", "TableName", "${StackName}-QuotaWardenRecords", {"stat": "Sum"}],
+                ["AWS/DynamoDB", "ReadThrottleEvents", "TableName", "${StackName}-QuotaWardenAccountConfig", {"stat": "Sum"}],
+                ["AWS/DynamoDB", "WriteThrottleEvents", "TableName", "${StackName}-QuotaWardenAccountConfig", {"stat": "Sum"}],
+                ["AWS/DynamoDB", "ReadThrottleEvents", "TableName", "${StackName}-QuotaWardenRegionConfig", {"stat": "Sum"}],
+                ["AWS/DynamoDB", "WriteThrottleEvents", "TableName", "${StackName}-QuotaWardenRegionConfig", {"stat": "Sum"}],
+                ["AWS/DynamoDB", "ReadThrottleEvents", "TableName", "${StackName}-HealthEvents", {"stat": "Sum"}],
+                ["AWS/DynamoDB", "WriteThrottleEvents", "TableName", "${StackName}-HealthEvents", {"stat": "Sum"}]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 0, "y": 18, "width": 12, "height": 6,
+              "properties": {
+                "title": "API Gateway requests, 4xx/5xx and p95 latency", "region": "${AWS::Region}", "view": "timeSeries", "stacked": false, "period": 300,
+                "metrics": [
+                  ["AWS/ApiGateway", "Count", "ApiName", "${StackName}-dashboard", "Stage", "prod", {"stat": "Sum", "label": "Requests"}],
+                  ["AWS/ApiGateway", "4XXError", "ApiName", "${StackName}-dashboard", "Stage", "prod", {"stat": "Sum", "label": "4xx"}],
+                  ["AWS/ApiGateway", "5XXError", "ApiName", "${StackName}-dashboard", "Stage", "prod", {"stat": "Sum", "label": "5xx"}],
+                  ["AWS/ApiGateway", "Latency", "ApiName", "${StackName}-dashboard", "Stage", "prod", {"stat": "p95", "label": "p95 latency", "yAxis": "right"}]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 12, "y": 18, "width": 12, "height": 6,
+              "properties": {
+                "title": "Web Lambda", "region": "${AWS::Region}", "view": "timeSeries", "stacked": false, "period": 300,
+                "metrics": [
+                  ["AWS/Lambda", "Invocations", "FunctionName", "${StackName}-web", {"stat": "Sum"}],
+                  ["AWS/Lambda", "Errors", "FunctionName", "${StackName}-web", {"stat": "Sum"}],
+                  ["AWS/Lambda", "Throttles", "FunctionName", "${StackName}-web", {"stat": "Sum"}],
+                  ["AWS/Lambda", "ConcurrentExecutions", "FunctionName", "${StackName}-web", {"stat": "Maximum"}],
+                  ["AWS/Lambda", "Duration", "FunctionName", "${StackName}-web", {"stat": "p95", "yAxis": "right"}]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 0, "y": 24, "width": 12, "height": 6,
+              "properties": {
+                "title": "Scheduler task: running vs desired", "region": "${AWS::Region}", "view": "timeSeries", "stacked": false, "period": 300,
+                "metrics": [
+                  ["ECS/ContainerInsights", "RunningTaskCount", "ClusterName", "${StackName}-cluster", "ServiceName", "${StackName}-scheduler", {"stat": "Average"}],
+                  ["ECS/ContainerInsights", "DesiredTaskCount", "ClusterName", "${StackName}-cluster", "ServiceName", "${StackName}-scheduler", {"stat": "Average"}]
+                ]
+              }
+            }
+          ]
+        }
+
+Outputs:
+  DashboardName:
+    Description: CloudWatch dashboard with the QuotaWarden operational metrics and alarms.
+    Value: !Ref OperationsDashboard

@@ -1,0 +1,201 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="860" viewBox="0 0 1200 860" role="img" aria-labelledby="qw-title qw-desc" font-family="Helvetica, Arial, sans-serif" font-size="13">
+  <title id="qw-title">QuotaWarden architecture</title>
+  <desc id="qw-desc">An operator browser reaches the Amazon API Gateway REST API over HTTPS (TLS 1.3 or 1.2 only, no custom domain), with a regional AWS WAF web ACL and Amazon Cognito sign-in. API Gateway calls a Lambda authorizer on every request, then invokes the Lambda web function, which runs the dashboard. Both run in the private subnets. The web function reads DynamoDB. The scheduler task in the private subnets, with a read-only root filesystem and uid 10001, sends one job per account and Region to Amazon SQS and publishes alerts to Amazon SNS. An AWS Lambda collector reads the queue and assumes the QuotaWarden-Direct role with an ExternalId in each monitored account to read Service Quotas and CloudWatch usage. A NAT gateway and VPC endpoints give the private subnets egress. AWS KMS holds the ExternalId key, which the stack always creates, and, unless KmsKeyArn is supplied, a data key for tables, secrets, queues, logs and artifacts plus a separate SNS key. Secrets Manager holds the API key, session key, Cognito client secret, Slack webhook URL and Jira API token. CloudWatch logs, alarms and dashboard, and S3 artifacts and optional access logs complete the central account.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#232f3e"/>
+    </marker>
+    <style>
+      .acct { fill: #ffffff; stroke: #232f3e; stroke-width: 2; }
+      .vpc { fill: #f2f8f0; stroke: #3f8624; stroke-width: 2; }
+      .pub { fill: #e6f2e0; stroke: #3f8624; stroke-width: 1; stroke-dasharray: 5 4; }
+      .priv { fill: #e3eef8; stroke: #147eba; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box { fill: #ffffff; stroke: #545b64; stroke-width: 1.5; rx: 6; }
+      .edge { fill: #f4ecfb; stroke: #8c4fff; stroke-width: 1.5; }
+      .compute { fill: #fdf0e3; stroke: #ed7100; stroke-width: 1.5; }
+      .data { fill: #e9f0fb; stroke: #2e73b8; stroke-width: 1.5; }
+      .sec { fill: #fbe9eb; stroke: #dd344c; stroke-width: 1.5; }
+      .ops { fill: #fbe9f3; stroke: #e7157b; stroke-width: 1.5; }
+      .cust { fill: #fff8e6; stroke: #b0840d; stroke-width: 1.5; }
+      .label { font-weight: bold; fill: #232f3e; }
+      .area { font-weight: bold; fill: #232f3e; font-size: 14px; }
+      .small { font-size: 12px; fill: #232f3e; }
+      .link { stroke: #232f3e; stroke-width: 1.5; fill: none; marker-end: url(#arrow); }
+      .join { stroke: #232f3e; stroke-width: 1.5; fill: none; }
+      .dash { stroke: #545b64; stroke-width: 1.3; fill: none; stroke-dasharray: 5 4; marker-end: url(#arrow); }
+      .note { font-size: 11px; fill: #545b64; }
+    </style>
+  </defs>
+
+  <rect width="1200" height="860" fill="#ffffff"/>
+
+  <!-- Operator -->
+  <rect class="box" x="20" y="120" width="120" height="60" rx="6"/>
+  <text class="label" x="80" y="146" text-anchor="middle">Operator</text>
+  <text class="small" x="80" y="164" text-anchor="middle">web browser</text>
+
+  <!-- Central account -->
+  <rect class="acct" x="160" y="20" width="790" height="820" rx="8"/>
+  <text class="area" x="175" y="42">Central account (CloudFormation stacks, deploy.sh)</text>
+
+  <!-- Edge -->
+  <rect class="edge" x="180" y="70" width="170" height="80" rx="6"/>
+  <text class="label" x="265" y="94" text-anchor="middle">Amazon API Gateway</text>
+  <text class="small" x="265" y="112" text-anchor="middle">REST, Regional, TLS 1.3/1.2</text>
+  <text class="small" x="265" y="128" text-anchor="middle">+ AWS WAF (WafRateLimit)</text>
+  <text class="small" x="265" y="144" text-anchor="middle">stage /prod, STRICT</text>
+
+  <rect class="sec" x="180" y="180" width="170" height="64" rx="6"/>
+  <text class="label" x="265" y="204" text-anchor="middle">Amazon Cognito</text>
+  <text class="small" x="265" y="222" text-anchor="middle">hosted sign-in, groups</text>
+  <text class="small" x="265" y="237" text-anchor="middle">Admins / Viewers</text>
+
+  <!-- VPC -->
+  <rect class="vpc" x="370" y="60" width="565" height="505" rx="8"/>
+  <text class="area" x="385" y="82">VPC (2 Availability Zones)</text>
+
+  <rect class="pub" x="385" y="92" width="535" height="110" rx="6"/>
+  <text class="small" x="395" y="110">Public subnets (no inbound from the internet)</text>
+  <text class="small" x="400" y="150">nothing here accepts inbound traffic</text>
+  <rect class="compute" x="700" y="120" width="200" height="70" rx="6"/>
+  <text class="label" x="800" y="144" text-anchor="middle">NAT gateway</text>
+  <text class="small" x="800" y="162" text-anchor="middle">UseNatGateway (default true)</text>
+  <text class="small" x="800" y="177" text-anchor="middle">egress to the internet</text>
+
+  <rect class="priv" x="385" y="215" width="535" height="337" rx="6"/>
+  <text class="small" x="395" y="233">Private subnets (UsePrivateSubnets, default true)</text>
+  <rect class="sec" x="400" y="245" width="200" height="50" rx="6"/>
+  <text class="label" x="500" y="265" text-anchor="middle">Lambda authorizer</text>
+  <text class="small" x="500" y="283" text-anchor="middle">session cookie or API key</text>
+  <rect class="compute" x="400" y="310" width="200" height="80" rx="6"/>
+  <text class="label" x="500" y="333" text-anchor="middle">Lambda web function</text>
+  <text class="small" x="500" y="351" text-anchor="middle">dashboard + API (Web Adapter)</text>
+  <text class="small" x="500" y="367" text-anchor="middle">streamed responses</text>
+  <text class="small" x="500" y="382" text-anchor="middle">no customer access</text>
+  <rect class="compute" x="400" y="405" width="200" height="92" rx="6"/>
+  <text class="label" x="500" y="428" text-anchor="middle">ECS Fargate scheduler</text>
+  <text class="small" x="500" y="446" text-anchor="middle">discovery, Automatic Management,</text>
+  <text class="small" x="500" y="462" text-anchor="middle">Health events, digests, dispatch</text>
+  <text class="note" x="500" y="484" text-anchor="middle">read-only root filesystem, uid 10001</text>
+  <rect class="box" x="700" y="245" width="200" height="160" rx="6"/>
+  <text class="label" x="800" y="268" text-anchor="middle">VPC endpoints</text>
+  <text class="small" x="800" y="288" text-anchor="middle">CreateVpcEndpoints (default true)</text>
+  <text class="small" x="800" y="310" text-anchor="middle">Interface, TCP 443 from tasks:</text>
+  <text class="small" x="800" y="328" text-anchor="middle">sqs, sts, secretsmanager, logs,</text>
+  <text class="small" x="800" y="346" text-anchor="middle">ecr.api, ecr.dkr, kms, sns,</text>
+  <text class="small" x="800" y="364" text-anchor="middle">monitoring</text>
+  <text class="small" x="800" y="390" text-anchor="middle">Gateway: DynamoDB, S3</text>
+  <text class="note" x="910" y="530" text-anchor="end">Task SG: no inbound rules.</text>
+  <text class="note" x="910" y="544" text-anchor="end">Endpoint SG: 443 only from the task SG.</text>
+
+  <!-- Data and messaging row -->
+  <rect class="data" x="180" y="590" width="170" height="70" rx="6"/>
+  <text class="label" x="265" y="614" text-anchor="middle">Amazon DynamoDB</text>
+  <text class="small" x="265" y="632" text-anchor="middle">Accounts registry, quotas,</text>
+  <text class="small" x="265" y="647" text-anchor="middle">summaries, records</text>
+
+  <rect class="ops" x="385" y="590" width="160" height="70" rx="6"/>
+  <text class="label" x="465" y="614" text-anchor="middle">Amazon SNS alerts</text>
+  <text class="small" x="465" y="632" text-anchor="middle">→ email</text>
+  <text class="small" x="465" y="647" text-anchor="middle">(Slack, Jira direct)</text>
+
+  <rect class="data" x="575" y="590" width="175" height="70" rx="6"/>
+  <text class="label" x="662" y="614" text-anchor="middle">Amazon SQS</text>
+  <text class="small" x="662" y="632" text-anchor="middle">1 job per account</text>
+  <text class="small" x="662" y="647" text-anchor="middle">and Region, + DLQ</text>
+
+  <rect class="compute" x="775" y="590" width="160" height="70" rx="6"/>
+  <text class="label" x="855" y="614" text-anchor="middle">AWS Lambda collector</text>
+  <text class="small" x="855" y="632" text-anchor="middle">Service Quotas + usage</text>
+  <text class="small" x="855" y="647" text-anchor="middle">MaximumConcurrency</text>
+
+  <!-- Bottom row -->
+  <rect class="sec" x="180" y="685" width="170" height="110" rx="6"/>
+  <text class="label" x="265" y="708" text-anchor="middle">AWS KMS</text>
+  <text class="small" x="265" y="726" text-anchor="middle">ExternalId key (always)</text>
+  <text class="small" x="265" y="742" text-anchor="middle">unless KmsKeyArn is set:</text>
+  <text class="small" x="265" y="757" text-anchor="middle">data key (tables, secrets,</text>
+  <text class="small" x="265" y="772" text-anchor="middle">queues, logs, artifacts)</text>
+  <text class="small" x="265" y="787" text-anchor="middle">+ separate SNS key</text>
+
+  <rect class="sec" x="385" y="685" width="160" height="110" rx="6"/>
+  <text class="label" x="465" y="708" text-anchor="middle">Secrets Manager</text>
+  <text class="small" x="465" y="726" text-anchor="middle">API key, session key,</text>
+  <text class="small" x="465" y="742" text-anchor="middle">Cognito client secret,</text>
+  <text class="small" x="465" y="757" text-anchor="middle">Slack webhook URL,</text>
+  <text class="small" x="465" y="772" text-anchor="middle">Jira API token</text>
+
+  <rect class="data" x="575" y="685" width="175" height="110" rx="6"/>
+  <text class="label" x="662" y="708" text-anchor="middle">Amazon S3</text>
+  <text class="small" x="662" y="726" text-anchor="middle">artifacts bucket,</text>
+  <text class="small" x="662" y="742" text-anchor="middle">S3 server access logs</text>
+
+  <rect class="ops" x="775" y="685" width="160" height="110" rx="6"/>
+  <text class="label" x="855" y="708" text-anchor="middle">Amazon CloudWatch</text>
+  <text class="small" x="855" y="726" text-anchor="middle">logs (LogRetentionDays),</text>
+  <text class="small" x="855" y="742" text-anchor="middle">alarms, operations</text>
+  <text class="small" x="855" y="757" text-anchor="middle">dashboard</text>
+
+  <text class="note" x="180" y="815">The collector Lambda runs outside the VPC. Retained on destroy: tables, buckets, queues, KMS keys (destroy.sh --purge removes them).</text>
+  <text class="note" x="180" y="831">EMF metrics: namespace QuotaWarden, dimension StackName; DispatchSkipped, CycleDurationSeconds.</text>
+
+  <!-- Monitored accounts -->
+  <rect class="acct" x="970" y="300" width="210" height="330" rx="8"/>
+  <text class="area" x="985" y="322">Each monitored account</text>
+  <rect class="cust" x="985" y="340" width="165" height="90" rx="6"/>
+  <text class="label" x="1067" y="362" text-anchor="middle">IAM role</text>
+  <text class="label" x="1067" y="378" text-anchor="middle">QuotaWarden-Direct-*</text>
+  <text class="small" x="1067" y="396" text-anchor="middle">ExternalId required</text>
+  <text class="small" x="1067" y="412" text-anchor="middle">read-only + AM start/stop</text>
+  <rect class="cust" x="985" y="455" width="165" height="60" rx="6"/>
+  <text class="label" x="1067" y="480" text-anchor="middle">Service Quotas</text>
+  <text class="small" x="1067" y="498" text-anchor="middle">+ Automatic Management</text>
+  <rect class="cust" x="985" y="540" width="165" height="60" rx="6"/>
+  <text class="label" x="1067" y="565" text-anchor="middle">CloudWatch usage</text>
+  <text class="small" x="1067" y="583" text-anchor="middle">metrics</text>
+
+  <!-- Flows: operator -->
+  <path class="link" d="M140,140 L178,110"/>
+  <text class="note" x="112" y="108">HTTPS</text>
+  <path class="dash" d="M140,165 L178,205"/>
+  <text class="note" x="122" y="200">sign-in</text>
+
+  <!-- Flows: API Gateway calls the authorizer on every request, then the web function -->
+  <path class="dash" d="M350,118 L398,268"/>
+  <text class="note" x="383" y="189">authorize</text>
+  <path class="link" d="M350,140 L398,335"/>
+  <path class="dash" d="M400,355 L312,248"/>
+  <text class="note" x="340" y="296" text-anchor="end">token check</text>
+
+  <!-- Flows: web and scheduler egress through VPC endpoints (AWS APIs) and the NAT gateway (internet) -->
+  <path class="join" d="M600,350 H680"/>
+  <path class="join" d="M600,440 H680 V160"/>
+  <path class="link" d="M680,160 H698"/>
+  <text class="note" x="674" y="155" text-anchor="end">internet</text>
+  <path class="link" d="M680,325 H698"/>
+  <text class="note" x="674" y="320" text-anchor="end">AWS APIs</text>
+
+  <!-- Flows: DynamoDB -->
+  <path class="link" d="M400,375 L290,588"/>
+  <path class="link" d="M400,470 L320,588"/>
+  <path class="link" d="M800,660 V672 H330 V662"/>
+
+  <!-- Flows: scheduler to SNS and SQS, queue to collector -->
+  <path class="link" d="M465,497 V588"/>
+  <path class="link" d="M580,497 L640,588"/>
+  <text class="note" x="606" y="522">enqueue</text>
+  <path class="link" d="M750,625 H773"/>
+
+  <!-- Flows: scheduler and collector assume the role in each monitored account -->
+  <path class="join" d="M600,488 H958"/>
+  <path class="link" d="M935,615 H958 V410 H983"/>
+  <text class="note" x="800" y="480" text-anchor="middle">sts:AssumeRole + ExternalId</text>
+  <path class="link" d="M1067,430 V453"/>
+  <path class="link" d="M1150,400 H1166 V570 H1152"/>
+
+  <!-- Flows: logs and encryption -->
+  <path class="link" d="M855,660 V683"/>
+  <path class="dash" d="M265,660 V683"/>
+  <text class="note" x="272" y="680">encrypt</text>
+</svg>

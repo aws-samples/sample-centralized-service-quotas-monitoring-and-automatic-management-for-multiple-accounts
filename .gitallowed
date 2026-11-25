@@ -1,0 +1,5 @@
+# Placeholder AWS account IDs used only in unit tests and documentation examples (not real accounts).
+(^|[^0-9])444455556666([^0-9]|$)
+(^|[^0-9])777788889999([^0-9]|$)
+(^|[^0-9])999999999999([^0-9]|$)
+(^|[^0-9])111111111111([^0-9]|$)

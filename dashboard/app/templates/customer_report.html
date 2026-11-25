@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="{{ csp }}">
+<meta name="referrer" content="no-referrer">
+<title>Service quota report - {{ account_id }}</title>
+<style>
+  body { font-family: -apple-system, "Segoe UI", Arial, sans-serif; color: #16191f; margin: 32px; max-width: 1100px; }
+  h1 { font-size: 22px; margin-bottom: 4px; }
+  h2 { font-size: 16px; margin-top: 28px; border-bottom: 1px solid #d5dbdb; padding-bottom: 4px; }
+  .muted { color: #5f6b7a; font-size: 13px; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; margin-top: 8px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #eaeded; vertical-align: top; }
+  th { background: #f2f3f3; }
+  .num { text-align: right; white-space: nowrap; }
+  .lvl { font-weight: 600; padding: 1px 6px; border-radius: 3px; font-size: 12px; white-space: nowrap; }
+  .critical { background: #fde7e7; color: #b0190f; }
+  .warning { background: #fff4e0; color: #8a5300; }
+  .watch { background: #eaf3ff; color: #0b5ab5; }
+  .ok { background: #e9f7ec; color: #1d6b2f; }
+  .unknown { background: #f2f3f3; color: #5f6b7a; }
+  .cards { display: flex; gap: 12px; margin-top: 12px; flex-wrap: wrap; }
+  .card { border: 1px solid #d5dbdb; border-radius: 6px; padding: 10px 16px; min-width: 120px; }
+  .card b { display: block; font-size: 20px; }
+  a { color: #0b5ab5; }
+</style>
+</head>
+<body>
+<h1>Service quota report</h1>
+<div class="muted">
+  Account {{ account_id }}{% if account_name and account_name != account_id %} ({{ account_name }}){% endif %}
+  &middot; Generated {{ generated_at }} by QuotaWarden
+</div>
+
+<p class="muted">
+  Usage is the peak of the last 7 days (or an exact count where the service API gives one).
+  Levels: Watch from {{ "%g"|format(thresholds.watch) }}%, Warning from {{ "%g"|format(thresholds.warning) }}%,
+  Critical from {{ "%g"|format(thresholds.critical) }}% of the limit.
+</p>
+
+<div class="cards">
+  <div class="card"><b>{{ total }}</b>Quotas with usage</div>
+  <div class="card"><b>{{ counts.critical }}</b>Critical</div>
+  <div class="card"><b>{{ counts.warning }}</b>Warning</div>
+  <div class="card"><b>{{ counts.watch }}</b>Watch</div>
+  <div class="card"><b>{{ at_risk_total }}</b>Need action</div>
+</div>
+
+<h2>Quotas that need action</h2>
+{% if at_risk %}
+<table>
+  <thead>
+    <tr>
+      <th>Level</th><th>Service</th><th>Quota</th><th>Region</th>
+      <th class="num">Usage</th><th class="num">Limit</th><th class="num">%</th>
+      <th>Trend</th><th>Recommendation</th>
+    </tr>
+  </thead>
+  <tbody>
+  {% for r in at_risk %}
+    <tr>
+      <td><span class="lvl {{ r.level }}">{{ r.level|capitalize }}</span></td>
+      <td>{{ r.service_name or r.service_code }}</td>
+      <td>{{ r.quota_name }}<br><span class="muted">{{ r.quota_code }}</span></td>
+      <td>{{ r.region }}</td>
+      <td class="num">{{ "%g"|format(r.value) }}</td>
+      <td class="num">{{ "%g"|format(r.limit) }}</td>
+      <td class="num">{{ "%.1f"|format(r.utilization_pct) }}</td>
+      <td>
+        {% if r.days_to_breach is not none %}About {{ r.days_to_breach|round|int }} days to the limit
+        {% elif r.trend == "rising" %}Rising
+        {% elif r.trend == "falling" %}Falling
+        {% elif r.trend == "flat" %}Flat
+        {% else %}-{% endif %}
+      </td>
+      <td>
+        {% if r.recommendation %}
+          {{ r.recommendation.text }}
+          {% if r.recommendation.console_url %}<br><a href="{{ r.recommendation.console_url }}" rel="noopener noreferrer">Open in Service Quotas</a>{% endif %}
+        {% else %}-{% endif %}
+      </td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% if at_risk_total > at_risk|length %}<p class="muted">Showing {{ at_risk|length }} of {{ at_risk_total }}.</p>{% endif %}
+{% else %}
+<p>No quota is at Warning or Critical, and none is expected to reach its limit within 30 days.</p>
+{% endif %}
+
+{% if gap_regions %}
+<h2>Regions with spend that are not scanned</h2>
+<p class="muted">These Regions had costs in the last 30 days but QuotaWarden does not check their quotas yet.</p>
+<table>
+  <thead><tr><th>Region</th><th class="num">Cost (USD, 30 days)</th></tr></thead>
+  <tbody>
+  {% for g in gap_regions %}<tr><td>{{ g.region }}</td><td class="num">{{ g.cost_usd }}</td></tr>{% endfor %}
+  </tbody>
+</table>
+{% endif %}
+
+<h2>Scan coverage</h2>
+{% if coverage %}
+<table>
+  <thead>
+    <tr><th>Region</th><th>Status</th><th>Services</th><th>Usage metrics</th><th>Missing key quotas</th><th>Last scan</th></tr>
+  </thead>
+  <tbody>
+  {% for c in coverage %}
+    <tr>
+      <td>{{ c.region }}</td>
+      <td>{{ c.status|capitalize }}</td>
+      <td>{{ c.services_succeeded }} of {{ c.services_discovered }} ok</td>
+      <td>{{ c.quotas_with_data }} of {{ c.quotas_with_usage_metric }} with data</td>
+      <td>{{ c.missing_key_quotas|join(", ") or "-" }}</td>
+      <td>{{ c.updated_at[:16]|replace("T", " ") }}</td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% else %}
+<p class="muted">No scan has recorded coverage for this account yet.</p>
+{% endif %}
+
+<p class="muted" style="margin-top:28px">
+  Whether AWS approves an increase without review depends on the quota and the request.
+  Requests above the suggested value may need a support case.
+</p>
+</body>
+</html>

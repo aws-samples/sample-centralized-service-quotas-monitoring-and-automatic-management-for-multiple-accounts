@@ -1,0 +1,173 @@
+QuotaWarden third-party software notices
+=======================================
+
+The QuotaWarden container image includes the Python packages listed below,
+installed from PyPI at the exact versions pinned in dashboard/requirements.txt.
+Each package is distributed under its own license. The full license text ships
+inside each installed package (site-packages/<package>-<version>.dist-info/)
+and is also available at the upstream URL given for each entry.
+
+The image is built on the python:3.12-slim base image (Debian), whose own
+components carry their own licenses; see https://hub.docker.com/_/python.
+
+------------------------------------------------------------------------------
+blinker 1.9.0
+  License: MIT
+  Upstream: https://github.com/pallets-eco/blinker
+  PyPI: https://pypi.org/project/blinker/1.9.0/
+  License text: LICENSE.txt in the package distribution
+------------------------------------------------------------------------------
+boto3 1.43.4
+  License: Apache-2.0
+  Upstream: https://github.com/boto/boto3
+  PyPI: https://pypi.org/project/boto3/1.43.4/
+  License text: LICENSE in the package distribution
+  Notice: https://github.com/boto/boto3/blob/develop/NOTICE
+------------------------------------------------------------------------------
+botocore 1.43.4
+  License: Apache-2.0
+  Upstream: https://github.com/boto/botocore
+  PyPI: https://pypi.org/project/botocore/1.43.4/
+  License text: LICENSE.txt in the package distribution
+  Notice: https://github.com/boto/botocore/blob/develop/NOTICE
+------------------------------------------------------------------------------
+certifi 2026.10.23
+  License: MPL-2.0
+  Upstream: https://github.com/certifi/python-certifi
+  PyPI: https://pypi.org/project/certifi/2026.10.23/
+  License text: LICENSE in the package distribution
+------------------------------------------------------------------------------
+cffi 2.1.1
+  License: MIT-0
+  Upstream: https://github.com/python-cffi/cffi
+  PyPI: https://pypi.org/project/cffi/2.1.1/
+  License text: LICENSE in the package distribution
+------------------------------------------------------------------------------
+charset-normalizer 3.5.2
+  License: MIT
+  Upstream: https://github.com/jawah/charset_normalizer
+  PyPI: https://pypi.org/project/charset-normalizer/3.5.2/
+  License text: LICENSE in the package distribution
+------------------------------------------------------------------------------
+click 8.5.1
+  License: BSD-3-Clause
+  Upstream: https://github.com/pallets/click
+  PyPI: https://pypi.org/project/click/8.5.1/
+  License text: LICENSE.txt in the package distribution
+------------------------------------------------------------------------------
+cryptography 50.0.2
+  License: Apache-2.0 OR BSD-3-Clause
+  Upstream: https://github.com/pyca/cryptography
+  PyPI: https://pypi.org/project/cryptography/50.0.2/
+  License text: LICENSE in the package distribution
+------------------------------------------------------------------------------
+flask 3.1.3
+  License: BSD-3-Clause
+  Upstream: https://github.com/pallets/flask
+  PyPI: https://pypi.org/project/flask/3.1.3/
+  License text: LICENSE.txt in the package distribution
+------------------------------------------------------------------------------
+flask-cors 6.0.2
+  License: MIT
+  Upstream: https://github.com/corydolphin/flask-cors
+  PyPI: https://pypi.org/project/flask-cors/6.0.2/
+  License text: LICENSE in the package distribution
+------------------------------------------------------------------------------
+gunicorn 23.0.0
+  License: MIT
+  Upstream: https://github.com/benoitc/gunicorn
+  PyPI: https://pypi.org/project/gunicorn/23.0.0/
+  License text: LICENSE in the package distribution
+------------------------------------------------------------------------------
+idna 3.20
+  License: BSD-3-Clause
+  Upstream: https://github.com/kjd/idna
+  PyPI: https://pypi.org/project/idna/3.20/
+  License text: LICENSE.md in the package distribution
+------------------------------------------------------------------------------
+itsdangerous 2.2.0
+  License: BSD-3-Clause
+  Upstream: https://github.com/pallets/itsdangerous
+  PyPI: https://pypi.org/project/itsdangerous/2.2.0/
+  License text: LICENSE.txt in the package distribution
+------------------------------------------------------------------------------
+jinja2 3.1.6
+  License: BSD-3-Clause
+  Upstream: https://github.com/pallets/jinja
+  PyPI: https://pypi.org/project/jinja2/3.1.6/
+  License text: LICENSE.txt in the package distribution
+------------------------------------------------------------------------------
+jmespath 1.1.0
+  License: MIT
+  Upstream: https://github.com/jmespath/jmespath.py
+  PyPI: https://pypi.org/project/jmespath/1.1.0/
+  License text: LICENSE in the package distribution
+------------------------------------------------------------------------------
+markupsafe 3.0.4
+  License: BSD-3-Clause
+  Upstream: https://github.com/pallets/markupsafe
+  PyPI: https://pypi.org/project/markupsafe/3.0.4/
+  License text: LICENSE.txt in the package distribution
+------------------------------------------------------------------------------
+packaging 26.3
+  License: Apache-2.0 OR BSD-2-Clause
+  Upstream: https://github.com/pypa/packaging
+  PyPI: https://pypi.org/project/packaging/26.3/
+  License text: LICENSE in the package distribution
+------------------------------------------------------------------------------
+pycparser 3.12
+  License: BSD-3-Clause
+  Upstream: https://github.com/eliben/pycparser
+  PyPI: https://pypi.org/project/pycparser/3.12/
+  License text: LICENSE in the package distribution
+------------------------------------------------------------------------------
+pyjwt 2.15.1
+  License: MIT
+  Upstream: https://github.com/jpadilla/pyjwt
+  PyPI: https://pypi.org/project/pyjwt/2.15.1/
+  License text: LICENSE in the package distribution
+------------------------------------------------------------------------------
+python-dateutil 2.9.0.post0
+  License: Apache-2.0 AND BSD-3-Clause
+  Upstream: https://github.com/dateutil/dateutil
+  PyPI: https://pypi.org/project/python-dateutil/2.9.0.post0/
+  License text: LICENSE in the package distribution
+------------------------------------------------------------------------------
+python-dotenv 1.2.2
+  License: BSD-3-Clause
+  Upstream: https://github.com/theskumar/python-dotenv
+  PyPI: https://pypi.org/project/python-dotenv/1.2.2/
+  License text: LICENSE in the package distribution
+------------------------------------------------------------------------------
+requests 2.33.1
+  License: Apache-2.0
+  Upstream: https://github.com/psf/requests
+  PyPI: https://pypi.org/project/requests/2.33.1/
+  License text: LICENSE in the package distribution
+  Notice: https://github.com/psf/requests/blob/main/NOTICE
+------------------------------------------------------------------------------
+s3transfer 0.17.1
+  License: Apache-2.0
+  Upstream: https://github.com/boto/s3transfer
+  PyPI: https://pypi.org/project/s3transfer/0.17.1/
+  License text: LICENSE.txt in the package distribution
+  Notice: https://github.com/boto/s3transfer/blob/develop/NOTICE.txt
+------------------------------------------------------------------------------
+six 1.17.0
+  License: MIT
+  Upstream: https://github.com/benjaminp/six
+  PyPI: https://pypi.org/project/six/1.17.0/
+  License text: LICENSE in the package distribution
+------------------------------------------------------------------------------
+urllib3 2.8.0
+  License: MIT
+  Upstream: https://github.com/urllib3/urllib3
+  PyPI: https://pypi.org/project/urllib3/2.8.0/
+  License text: LICENSE.txt in the package distribution
+------------------------------------------------------------------------------
+werkzeug 3.1.9
+  License: BSD-3-Clause
+  Upstream: https://github.com/pallets/werkzeug
+  PyPI: https://pypi.org/project/werkzeug/3.1.9/
+  License text: LICENSE.txt in the package distribution
+------------------------------------------------------------------------------
