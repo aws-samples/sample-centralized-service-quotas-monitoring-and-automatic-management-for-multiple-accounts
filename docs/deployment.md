@@ -5,7 +5,7 @@ This guide deploys QuotaWarden in your central AWS account. Monitored accounts a
 ## Prerequisites
 
 - An AWS account for QuotaWarden, with permissions to create the stacks (CloudFormation, IAM, VPC, ECS, ECR, API Gateway, WAF, Cognito, DynamoDB, Lambda, SQS, SNS, S3, KMS, CloudWatch and Secrets Manager; see [permissions.md](permissions.md#deployer)).
-- Tools: AWS CLI v2, `jq`, `openssl`, `zip`, `python3` 3.10 or later, bash, and Docker or [Finch](https://github.com/runfinch/finch).
+- Tools: AWS CLI v2, `jq`, `openssl`, `zip`, `python3` 3.10 or later with `boto3` (the onboarding and offboarding scripts use it; macOS's `/usr/bin/python3` is 3.9, so install a newer Python), bash, and Docker or [Finch](https://github.com/runfinch/finch).
 - Business or Enterprise Support in the monitored accounts if you want Health events.
 
 > Finch shares only your home folder with its VM. Clone the repository somewhere under `~` (not `/tmp`), or the image build fails with `lstat .../deploy/Containerfile: no such file or directory`.

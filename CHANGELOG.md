@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Fixes and docs from a new-user deploy test
+- Docs: `AlertEmail` is marked optional in the README quick start (it already was in deployment.md), and the prerequisites say that `python3` needs `boto3` and that macOS's built-in Python 3.9 is too old.
 
 - Scan coverage: the account list no longer stays on "Loading…" with `notes.push is not a function` when an account has a region gap, a Bedrock note or a missing optional permission (a second `var notes = ''` replaced the list). New node test `tests/js/coverage_render.test.mjs`.
 - `add-direct-account.sh` and the other registry scripts: when the `<StackName>-Accounts` table can't be read, the error also asks to check the aws CLI, the AWS profile and `AWS_REGION` before redeploying. Behavior is unchanged.

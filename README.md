@@ -107,14 +107,14 @@ In each monitored account, QuotaWarden needs one IAM role created from [`deploy/
 ## Prerequisites
 
 - An AWS account for QuotaWarden (the central account), with permissions to create the CloudFormation stacks, IAM roles, VPC, ECS, API Gateway, WAF, Cognito, DynamoDB, Lambda, SQS, SNS, ECR, S3, KMS, CloudWatch and Secrets Manager resources.
-- AWS CLI v2, `jq`, `python3` (3.10 or later), `openssl`, `zip`, bash, and Docker or [Finch](https://github.com/runfinch/finch).
+- AWS CLI v2, `jq`, `python3` 3.10 or later with `boto3` (the onboarding and offboarding scripts use it; macOS's `/usr/bin/python3` is 3.9, so install a newer Python), `openssl`, `zip`, bash, and Docker or [Finch](https://github.com/runfinch/finch).
 - Business or Enterprise Support in the monitored accounts for Health events. Quota and usage monitoring works with any support plan.
 
 ## Quick start
 
 Full guide, parameter reference and troubleshooting: [docs/deployment.md](docs/deployment.md).
 
-1. Create your parameters file and set at least `StackName`, `RepositoryName`, `RegionAllowlist`, `CognitoDomainPrefix` and `AlertEmail`:
+1. Create your parameters file and set at least `StackName`, `RepositoryName`, `RegionAllowlist` and `CognitoDomainPrefix`. `AlertEmail` is optional; set it if you want alert emails:
    ```bash
    cp deploy/cloudformation/parameters.example.json deploy/cloudformation/parameters.json
    ```
