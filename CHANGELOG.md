@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixes and docs from a new-user deploy test
+
+- Scan coverage: the account list no longer stays on "Loading…" with `notes.push is not a function` when an account has a region gap, a Bedrock note or a missing optional permission (a second `var notes = ''` replaced the list). New node test `tests/js/coverage_render.test.mjs`.
+- `add-direct-account.sh` and the other registry scripts: when the `<StackName>-Accounts` table can't be read, the error also asks to check the aws CLI, the AWS profile and `AWS_REGION` before redeploying. Behavior is unchanged.
+- Docs: `DirectRoleNamePrefix` and the web, API throttle and collector concurrency keys are in the example file (collector defaults `60`/`50`, not `50`/`15`); the Region comes only from `AWS_REGION`; `QW_STACK_TAGS` before the first run; `build-and-push.sh` also creates `<StackName>-database`; authenticator setup and lost authenticators; where the admin credentials file is written; the role template path, ExternalId kept out of shell history and `--tags` for the customer role stack; `remove-direct-account.sh` refuses the last account; `destroy.sh` duration; two log groups that no stack owns; the role stack name to delete.
+
 ### Security hardening
 
 - Content Security Policy: `style-src` and `font-src` no longer allow `https://cdnjs.cloudflare.com` (nothing loads from it).

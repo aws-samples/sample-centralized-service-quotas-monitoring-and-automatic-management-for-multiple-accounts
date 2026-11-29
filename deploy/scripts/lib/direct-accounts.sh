@@ -33,5 +33,5 @@ qw_registry() {
 qw_require_registry() {
     "${AWS[@]}" dynamodb describe-table --table-name "${STACK}-Accounts" \
         --query 'Table.TableStatus' --output text >/dev/null 2>&1 \
-        || die "table ${STACK}-Accounts not found; deploy or upgrade the stack with deploy.sh first"
+        || die "table ${STACK}-Accounts not found or not readable in ${REGION}. Check the aws CLI and the AWS profile (aws sts get-caller-identity must work) and that AWS_REGION is the deployment Region. If they are right, deploy or upgrade the stack with deploy.sh first"
 }

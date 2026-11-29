@@ -395,3 +395,7 @@ its stack.
    for deletion in 30 days.
 
 The purge cannot be undone. Export what you need first.
+
+`destroy.sh` takes about 30 to 40 minutes. Deleting `<StackName>-service` can show no progress for 20 minutes or more while Lambda releases its network interfaces; let it run.
+
+Two log groups are not owned by any stack: `/aws/ecs/containerinsights/<StackName>-cluster/performance` and `API-Gateway-Execution-Logs_<api-id>/prod` (`<api-id>` is the first part of the dashboard URL). Delete them with `aws logs delete-log-group` after `destroy.sh`.

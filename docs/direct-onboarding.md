@@ -34,18 +34,22 @@ To remove an account, see [offboarding.md](offboarding.md).
 
 ## 2. Customer account: create the role
 
-In the monitored account (IAM is global, so one stack in any Region):
+In the monitored account (IAM is global, so one stack in any Region). Read the ExternalId without echo first, so it stays out of shell history:
 
 ```bash
+read -r -s QW_EXTERNAL_ID   # paste, then Enter
 aws cloudformation deploy \
-  --template-file customer-trusting-role-direct.yaml \
+  --template-file deploy/cloudformation/customer-trusting-role-direct.yaml \
   --stack-name quotawarden-direct-trust \
   --capabilities CAPABILITY_NAMED_IAM \
   --parameter-overrides \
       PartnerAccountId=<CENTRAL_ACCOUNT_ID> \
       PartnerQuotaWardenStackName=<StackName> \
-      ExternalId=<EXTERNAL_ID>
+      ExternalId="$QW_EXTERNAL_ID"
+unset QW_EXTERNAL_ID
 ```
+
+`--template-file` is the path from the repository root; use the file name alone if the account owner runs it from the folder you sent it to. Add `--tags Key=Value` to tag the role stack.
 
 Or create the stack in the CloudFormation console with the same parameters.
 
@@ -70,6 +74,8 @@ Without `QW_EXTERNAL_ID` the script asks for it with hidden input, so the Extern
 3. queues a Collect Now for the account.
 
 It updates no stack and restarts nothing: the scheduler and the collector read the registry at runtime. The parameters file is read (`StackName`, `DirectRoleNamePrefix`) but not written. Use the same script to change an account's role ARN, ExternalId, name or mode. The scripts need `python3` with `boto3`.
+
+If the script says `table <StackName>-Accounts not found` after a successful deploy, first check the shell: `aws sts get-caller-identity` must work and `AWS_REGION` must be the deployment Region.
 
 ### Account fields
 
@@ -136,4 +142,4 @@ Details: [secret-rotation.md](secret-rotation.md#externalids).
 
 ## Removing an account
 
-Follow [offboarding.md](offboarding.md): agree whether to stop Automatic Management, run `remove-direct-account.sh`, delete the account's data if needed, and ask the account owner to delete the `quotawarden-direct-trust` stack.
+Follow [offboarding.md](offboarding.md): agree whether to stop Automatic Management, run `remove-direct-account.sh`, delete the account's data if needed, and ask the account owner to delete the role stack (`quotawarden-direct-trust` if they used the example name; the stack that has the `TrustingRoleArn` output).

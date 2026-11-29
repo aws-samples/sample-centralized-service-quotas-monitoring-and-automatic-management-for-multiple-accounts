@@ -49,4 +49,4 @@ Check your own retention obligations before deleting anything.
 
 ## 4. Remove access
 
-Ask the account owner to delete the `quotawarden-direct-trust` stack. If the role was created by a StackSet, delete the account's stack instance instead ([onboarding-at-scale.md](onboarding-at-scale.md#offboarding-at-scale)).
+Ask the account owner to delete the role stack (`quotawarden-direct-trust` if they used the example name; the stack that has the `TrustingRoleArn` output). If the role was created by a StackSet, delete the account's stack instance instead ([onboarding-at-scale.md](onboarding-at-scale.md#offboarding-at-scale)).

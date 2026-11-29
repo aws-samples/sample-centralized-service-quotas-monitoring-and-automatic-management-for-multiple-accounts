@@ -159,8 +159,10 @@ for your own Regions and usage.
 ## Clean up
 
 1. For each monitored account, follow the offboarding guide: decide whether
-   to stop Automatic Management, run `remove-direct-account.sh`, and ask the
-   account owner to delete the role stack or the StackSet instances.
+   to stop Automatic Management and ask the account owner to delete the role
+   stack or the StackSet instances. Run `remove-direct-account.sh` for every
+   account except the last one; the script refuses to remove the last
+   account, and `destroy.sh --purge` deletes the registry with it.
 2. Delete the central stacks:
 
    ```bash

@@ -148,6 +148,8 @@ aws cognito-idp admin-add-user-to-group \
 Group membership is read at sign-in and refreshed every hour, so adding or
 removing a user takes effect within an hour (or at the next sign-in).
 
+Lost authenticator: an admin deletes and re-creates the user (`aws cognito-idp admin-delete-user`, then `admin-create-user` and `admin-add-user-to-group`); the user registers a new authenticator at the next sign-in.
+
 ## Security notes
 
 - **CSRF.** Every change request (POST, PUT, PATCH, DELETE) must send the

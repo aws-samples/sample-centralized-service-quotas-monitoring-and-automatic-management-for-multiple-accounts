@@ -123,11 +123,12 @@ Full guide, parameter reference and troubleshooting: [docs/deployment.md](docs/d
    export AWS_REGION=us-east-1   # and AWS_PROFILE if you use one
    ./deploy/scripts/build-and-push.sh deploy/cloudformation/parameters.json
    ```
+   The Region is not a parameter: every script uses `AWS_REGION` (default `us-east-1`). Export the same `AWS_REGION` for `build-and-push.sh`, `deploy.sh`, the onboarding scripts and `destroy.sh`. To tag every stack and its resources, set `QW_STACK_TAGS="Key=Value ..."` for both scripts before the first run.
 3. Deploy the stacks (a first deployment takes about 20 to 30 minutes):
    ```bash
    ./deploy/scripts/deploy.sh deploy/cloudformation/parameters.json
    ```
-4. Open the dashboard URL that `deploy.sh` prints (`https://<api-id>.execute-api.<region>.amazonaws.com/prod/`). A new API can answer 403 for about 2 minutes. Sign in as `admin` with the temporary password in `quotawarden-admin-credentials.txt`, set a new password, register an authenticator app (MFA is required by default), and delete the file.
+4. Open the dashboard URL that `deploy.sh` prints (`https://<api-id>.execute-api.<region>.amazonaws.com/prod/`). A new API can answer 403 for about 2 minutes. Sign in as `admin` with the temporary password in `quotawarden-admin-credentials.txt` (written to the folder where you ran `deploy.sh`), set a new password, register an authenticator app (MFA is required by default), and delete the file. Cognito shows a QR code; choose **Show secret key** to enter the key by hand. Enter a 6-digit code and an optional device name. Later sign-ins ask for a code.
 
 `parameters.json` and the credentials file are git-ignored. Never commit them. `deploy.sh` reads secret values from the parameters file and writes them to Secrets Manager through temporary files, never on the command line.
 
@@ -188,6 +189,8 @@ Dashboard users sign in with the Cognito user pool that the deployment creates. 
 
 Users in no group are read-only. The server checks the group on every change request and answers 403 for non-admins. `deploy.sh` puts the first `admin` user in `QuotaWardenAdmins`. Add more users with `aws cognito-idp admin-add-user-to-group` ([docs/dashboard.md](docs/dashboard.md#roles)).
 
+Lost authenticator: an admin deletes and re-creates the user (`aws cognito-idp admin-delete-user`, then `admin-create-user` and `admin-add-user-to-group`); the user registers a new authenticator at the next sign-in.
+
 ## Automatic Management modes
 
 QuotaWarden changes nothing in Automatic Management until you choose a mode:
@@ -245,12 +248,16 @@ To opt out, set `"AdoptionTracking": "false"` in the parameters file before depl
 
 ## Clean-up
 
-1. For each monitored account, follow [docs/offboarding.md](docs/offboarding.md): decide whether to stop Automatic Management, run `remove-direct-account.sh`, and ask the account owner to delete the role stack (or delete the StackSet instances, see [docs/onboarding-at-scale.md](docs/onboarding-at-scale.md#offboarding-at-scale)).
+1. For each monitored account, follow [docs/offboarding.md](docs/offboarding.md): decide whether to stop Automatic Management and ask the account owner to delete the role stack (`quotawarden-direct-trust` if they used the example name; the stack that has the `TrustingRoleArn` output), or delete the StackSet instances ([docs/onboarding-at-scale.md](docs/onboarding-at-scale.md#offboarding-at-scale)). Run `remove-direct-account.sh` for every account except the last one; the script refuses to remove the last account, and `destroy.sh --purge` deletes the registry with it.
 2. Delete the central stacks:
    ```bash
    ./deploy/scripts/destroy.sh deploy/cloudformation/parameters.json
    ```
    `destroy.sh` deletes all `<StackName>-*` stacks and the ECR images. It keeps the DynamoDB tables, the artifacts and access-log buckets, the collector queues and the KMS keys: the ExternalId key, and the data and SNS keys when the stack created them (`DeletionPolicy: Retain`). To delete them too, run `./deploy/scripts/destroy.sh <params> [profile] --purge` and type `purge <StackName>` when asked.
+
+   `destroy.sh` takes about 30 to 40 minutes. Deleting `<StackName>-service` can show no progress for 20 minutes or more while Lambda releases its network interfaces; let it run.
+
+   Two log groups are not owned by any stack: `/aws/ecs/containerinsights/<StackName>-cluster/performance` and `API-Gateway-Execution-Logs_<api-id>/prod` (`<api-id>` is the first part of the dashboard URL). Delete them with `aws logs delete-log-group` after `destroy.sh`.
 
 ## Limitations
 

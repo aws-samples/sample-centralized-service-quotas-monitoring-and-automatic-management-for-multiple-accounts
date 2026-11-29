@@ -25,13 +25,15 @@ cp deploy/cloudformation/parameters.example.json deploy/cloudformation/parameter
 
 `parameters.json` is git-ignored. After onboarding it holds the ExternalIds, so keep it out of source control and shared drives.
 
+The Region is not a parameter: every script uses `AWS_REGION` (default `us-east-1`). Export the same `AWS_REGION` for `build-and-push.sh`, `deploy.sh`, the onboarding scripts and `destroy.sh`.
+
 | Parameter | Default in the example | Meaning |
 |---|---|---|
 | `StackName` | `quotawarden` | Prefix for every stack and resource. Lowercase letters, digits and `-`. |
 | `RepositoryName` | `quotawarden` | ECR repository name. Use a different value for each QuotaWarden stack in the same account. |
 | `ImageUri` | placeholder | Leave it. `build-and-push.sh` writes it in Step 3. |
 | `RegionAllowlist` | `us-east-1` | Comma-separated Regions to collect for every account. **Required**: empty means nothing is collected, and preflight fails. |
-| `DirectRoleNamePrefix` | `QuotaWarden-Direct-` (not in the example) | Accepted role name prefix, or a comma-separated list. |
+| `DirectRoleNamePrefix` | `QuotaWarden-Direct-` | Accepted role name prefix, or a comma-separated list. |
 | `DirectRoleSessionName` | `quotawarden-direct` (not in the example) | Role session name, visible in the monitored account's CloudTrail. |
 | `CognitoDomainPrefix` | `quotawarden-<ACCOUNT_ID>` | Cognito hosted sign-in domain. Must be globally unique. |
 | `AdminEmail` | empty | Optional email of the `admin` dashboard user (marked verified), used for password resets and the audit log. |
@@ -50,6 +52,11 @@ cp deploy/cloudformation/parameters.example.json deploy/cloudformation/parameter
 | `UsePrivateSubnets` | `true` | Runs the web function, the authorizer and the scheduler task in private subnets behind a NAT gateway. `false` puts the scheduler task in the public subnets and runs the two functions outside the VPC. Nothing accepts inbound connections in either case. |
 | `WebFunctionMemory` | `1024` | Web function memory in MB (512, 1024, 1769, 2048 or 3008). CPU scales with memory. |
 | `WebProvisionedConcurrency` | `0` | Pre-warmed web function instances on the `live` alias. `0` means on-demand only: the first request after an idle period takes about 3 to 4.5 s. Each instance costs about US$11 per month at 1,024 MB ([cost-estimates.md](cost-estimates.md)) and does not warm the authorizer. |
+| `WebReservedConcurrency` | `120` | Reserved concurrency of the web function (at least `WebProvisionedConcurrency`, and above `ApiThrottleBurstLimit`). |
+| `WebAuthorizerReservedConcurrency` | `120` | Reserved concurrency of the authorizer function. Must be at least `WebReservedConcurrency`. |
+| `WebMaxConcurrentExports`, `WebMaxExportsPerUser` | `10`, `1` | CSV exports running at once in the deployment and per user; above them the export gets 429 with `Retry-After`. The total must be at most `WebReservedConcurrency` minus `ApiThrottleBurstLimit` (preflight fails otherwise). |
+| `ApiThrottleBurstLimit`, `ApiThrottleRateLimit` | `100`, `100` | API Gateway stage throttle (burst, requests per second). Above it clients get 429. Keep the burst at or below both reserved concurrencies. |
+| `ReservedConcurrency`, `MaximumConcurrency` | `60`, `50` | Collector Lambda reserved concurrency and SQS maximum concurrency. Maximum must not exceed reserved. |
 | `ExistingVpcId`, `ExistingPublicSubnetIds`, `SnsHealthTopicArn`, `SnsAlertsTopicArn` | empty | Not used by `deploy.sh`. It always creates the VPC and the SNS topics. Leave them empty. |
 | `AdoptionTracking` | `true` | `false` skips the tracking stack. See [Operational metrics](../README.md#operational-metrics). |
 
@@ -57,10 +64,6 @@ Optional keys that are not in the example file:
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `WebReservedConcurrency` | `120` | Reserved concurrency of the web function (at least `WebProvisionedConcurrency`, and above `ApiThrottleBurstLimit`). |
-| `WebAuthorizerReservedConcurrency` | `120` | Reserved concurrency of the authorizer function. Must be at least `WebReservedConcurrency`. |
-| `WebMaxConcurrentExports`, `WebMaxExportsPerUser` | `10`, `1` | CSV exports running at once in the deployment and per user; above them the export gets 429 with `Retry-After`. The total must be at most `WebReservedConcurrency` minus `ApiThrottleBurstLimit` (preflight fails otherwise). |
-| `ApiThrottleBurstLimit`, `ApiThrottleRateLimit` | `100`, `100` | API Gateway stage throttle (burst, requests per second). Above it clients get 429. Keep the burst at or below both reserved concurrencies. |
 | `SchedulerTaskCpu`, `SchedulerTaskMemory` | `512`, `2048` | Scheduler task size. |
 | `MaxEventAgeDays` | `7` | Health events that started (or were last updated) longer ago than this are recorded but not notified. `0` turns the check off. |
 | `ReminderDays` | `7` | An Action required record that stays open gets one reminder per channel this often. `0` turns reminders off. |
@@ -68,7 +71,6 @@ Optional keys that are not in the example file:
 | `AutoResolveBelowThreshold`, `AutoResolveCollections` | `false`, `2` | `true` resolves an Action required record after that many collections in a row below the warning threshold. Health event closures never resolve a record. |
 | `NotificationProtocols` | `email` | Protocols allowed when subscribing endpoints from the dashboard. |
 | `EnableWaf` | `true` | Regional AWS WAF web ACL on the API Gateway stage. |
-| `ReservedConcurrency`, `MaximumConcurrency` | `50`, `15` | Collector Lambda reserved concurrency and SQS maximum concurrency. Maximum must not exceed reserved. |
 
 The defaults reserve 300 of the Region's Lambda concurrency (web 120,
 authorizer 120, collector 60). Lambda keeps 100 unreserved, so the account
@@ -83,7 +85,9 @@ export AWS_REGION=us-east-1          # and AWS_PROFILE if you use one
 ./deploy/scripts/build-and-push.sh deploy/cloudformation/parameters.json
 ```
 
-On the first run this creates the ECR repository (stack `<StackName>-ecr`). It builds the image for linux/amd64, pushes it, and writes `ImageUri` into your parameters file. The tag is the git commit when the image sources are committed, otherwise a hash of the sources.
+To tag every stack and its resources, set `QW_STACK_TAGS="Key=Value ..."` for both scripts before the first run.
+
+On the first run this creates the `<StackName>-database` stack (it holds the data KMS key that encrypts the repository) and the ECR repository (stack `<StackName>-ecr`). It builds the image for linux/amd64, pushes it, and writes `ImageUri` into your parameters file. The tag is the git commit when the image sources are committed, otherwise a hash of the sources.
 
 ## Step 4: Deploy
 

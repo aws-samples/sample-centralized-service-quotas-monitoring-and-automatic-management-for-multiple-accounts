@@ -715,7 +715,6 @@
             return html`<button class="${S.covF === x[0] ? 'on' : ''}" data-action="covF" data-v="${x[0]}">${x[1]}<span>${n}</span></button>`;
         })}`);
         var notes = [];
-        var notes = '';
         pg.items.forEach(function (acc) {
             var nm = acc.name || acc.account_id, g = acc.region_gap;
             if (g && g.status === 'gap') notes.push(html`<div class="notice"><b>Region gap:</b> ${nm} had spend in the last 30 days in regions QuotaWarden doesn't scan: ${(g.regions || []).map(function (r, i) { return html`${i ? ', ' : ''}${r.region} ($${r.cost_usd})`; })}.</div>`);

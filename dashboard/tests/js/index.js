@@ -3,3 +3,4 @@
 // and runs the *.test.mjs files directly.
 import('./qw_components.test.mjs');
 import('./safe_html.test.mjs');
+import('./coverage_render.test.mjs');
