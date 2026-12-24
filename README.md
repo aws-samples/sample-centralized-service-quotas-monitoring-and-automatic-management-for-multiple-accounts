@@ -283,7 +283,7 @@ env -u AWS_PROFILE AWS_ACCESS_KEY_ID=testing AWS_SECRET_ACCESS_KEY=testing \
 node --test tests/js/
 ```
 
-CI (`.github/workflows/ci.yml`) also runs cfn-lint, checkov, bandit and shellcheck. With `CI=true` (set by GitHub Actions) the time budgets of `tests/perf` are reported but not asserted; their no-Scan and items-read checks still run.
+CI (`.github/workflows/ci.yml`) also runs the JavaScript tests (`node --test tests/js/`), cfn-lint, checkov, bandit and shellcheck. With `CI=true` (set by GitHub Actions) the time budgets of `tests/perf` are reported but not asserted; their no-Scan and items-read checks still run.
 
 The tests mock AWS calls. The dummy credentials keep them from reaching a real account.
 

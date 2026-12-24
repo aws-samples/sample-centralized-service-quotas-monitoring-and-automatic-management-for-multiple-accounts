@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### CI runs the JavaScript tests
+- `ci.yml` has a new `js-tests` job that runs `node --test tests/js/` from `dashboard/`. It uses a SHA-pinned `actions/setup-node`, read-only permissions and no secrets.
+
 ### Fixes and docs from a new-user deploy test
 - Docs: `AlertEmail` is marked optional in the README quick start (it already was in deployment.md), and the prerequisites say that `python3` needs `boto3` and that macOS's built-in Python 3.9 is too old.
 

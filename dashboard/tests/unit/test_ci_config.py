@@ -16,8 +16,18 @@ def _workflow():
     return yaml.safe_load(WORKFLOW.read_text())
 
 
-def test_workflow_has_the_five_jobs():
-    assert set(_workflow()["jobs"]) == {"test", "cfn-lint", "checkov", "bandit", "shellcheck"}
+def test_workflow_has_the_six_jobs():
+    assert set(_workflow()["jobs"]) == {
+        "test", "js-tests", "cfn-lint", "checkov", "bandit", "shellcheck"}
+
+
+def test_js_tests_job_runs_node_test_from_dashboard():
+    steps = _workflow()["jobs"]["js-tests"]["steps"]
+    uses = [step["uses"] for step in steps if "uses" in step]
+    assert any(ref.startswith("actions/setup-node@") for ref in uses)
+    runs = [step for step in steps if "run" in step]
+    assert any(step["run"].strip() == "node --test tests/js/"
+               and step.get("working-directory") == "dashboard" for step in runs)
 
 
 def test_workflow_token_is_read_only():
