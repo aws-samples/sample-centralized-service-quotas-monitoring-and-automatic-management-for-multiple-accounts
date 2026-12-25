@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### CI runs each check once on pull requests
+- `ci.yml` now runs on `push` only for `main` and on `pull_request` only for pull requests that target `main`. Before, a push to a branch with an open pull request started two runs of every job. Job names, permissions, pinned actions and the `concurrency` block are unchanged.
+
 ### CI runs the JavaScript tests
 - `ci.yml` has a new `js-tests` job that runs `node --test tests/js/` from `dashboard/`. It uses a SHA-pinned `actions/setup-node`, read-only permissions and no secrets.
 
