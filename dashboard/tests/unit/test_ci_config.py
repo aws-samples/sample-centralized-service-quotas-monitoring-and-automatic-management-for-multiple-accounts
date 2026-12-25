@@ -40,7 +40,12 @@ def test_workflow_token_is_read_only():
 def test_workflow_triggers_and_concurrency():
     wf = _workflow()
     # PyYAML reads the bare key `on` as True.
-    assert wf.get("on", wf.get(True)) == ["push", "pull_request"]
+    # Push runs only for main, so a push to a PR branch does not start a
+    # second run next to the pull_request run.
+    assert wf.get("on", wf.get(True)) == {
+        "push": {"branches": ["main"]},
+        "pull_request": {"branches": ["main"]},
+    }
     assert "group" in wf["concurrency"]
 
 
