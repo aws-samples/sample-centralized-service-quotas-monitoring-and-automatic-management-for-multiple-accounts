@@ -191,6 +191,29 @@ delete_stack() {
     fi
 }
 
+# Delete one DynamoDB table. A table that is already gone counts as deleted.
+# On any other error, wait and retry once, then print the AWS error message.
+delete_table() {
+    local table="$1" err attempt
+    for attempt in 1 2; do
+        if err="$(aws dynamodb delete-table --table-name "${table}" \
+                --region "${REGION}" --profile "${PROFILE}" 2>&1 >/dev/null)"; then
+            echo "  Deleted table: ${table}"
+            return 0
+        fi
+        if [[ "${err}" == *ResourceNotFoundException* ]]; then
+            echo "  Deleted table: ${table} (already gone)"
+            return 0
+        fi
+        if [[ "${attempt}" == "1" ]]; then
+            echo "  Could not delete table ${table}, retrying in 5s: ${err}"
+            sleep 5
+        fi
+    done
+    echo "  WARNING: could not delete table ${table}: ${err}"
+    return 1
+}
+
 # 1. Delete images from ECR repo so the ECR stack can be deleted.
 echo ""
 echo "---- Emptying ECR repository ${REPO_NAME} ----"
@@ -334,11 +357,7 @@ if [[ "${PURGE}" == "1" ]]; then
                 && aws dynamodb wait table-exists --table-name "${t}" \
                     --region "${REGION}" --profile "${PROFILE}" 2>/dev/null || true
         fi
-        if aws dynamodb delete-table --table-name "${t}" \
-                --region "${REGION}" --profile "${PROFILE}" >/dev/null 2>&1; then
-            echo "  Deleted table: ${t}"
-        else
-            echo "  WARNING: could not delete table ${t}"
+        if ! delete_table "${t}"; then
             PURGE_FAILED=1
         fi
     done
