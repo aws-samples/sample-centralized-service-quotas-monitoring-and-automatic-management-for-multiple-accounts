@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### destroy.sh --purge table delete
+- `destroy.sh --purge` no longer reports a DynamoDB table as failed when it is already gone (`ResourceNotFoundException`). A failed `delete-table` is retried once after 5 seconds, and the warning now shows the AWS error message. A real failure still ends with `Purge INCOMPLETE`. New tests in `test_destroy_purge.py`.
+
 ### CI runs the JavaScript tests
 - `ci.yml` has a new `js-tests` job that runs `node --test tests/js/` from `dashboard/`. It uses a SHA-pinned `actions/setup-node`, read-only permissions and no secrets.
 

@@ -39,6 +39,22 @@ if svc == "cloudformation" and op == "describe-stack-resources":
     sys.exit(0)
 if svc == "dynamodb" and op == "list-tables":
     print("\t".join(state["tables"])); sys.exit(0)
+if svc == "dynamodb" and op == "delete-table":
+    # state["delete_table"][name] is a list of outcomes, one per call: "ok", "gone" or an error text.
+    outcomes = state.get("delete_table", {}).get(opt("--table-name"))
+    if outcomes:
+        n = state.setdefault("delete_calls", {}).get(opt("--table-name"), 0)
+        state["delete_calls"][opt("--table-name")] = n + 1
+        json.dump(state, open(state_file, "w"))
+        outcome = outcomes[min(n, len(outcomes) - 1)]
+        if outcome == "gone":
+            sys.stderr.write("An error occurred (ResourceNotFoundException) when calling the DeleteTable "
+                             "operation: Requested resource not found: Table: " + opt("--table-name") + " not found\n")
+            sys.exit(254)
+        if outcome != "ok":
+            sys.stderr.write(outcome + "\n")
+            sys.exit(254)
+    sys.exit(0)
 if svc == "dynamodb" and op == "describe-table":
     print("True"); sys.exit(0)
 if svc == "sts":
@@ -186,3 +202,40 @@ def test_purge_flag_position_is_free(tmp_path):
     assert all(c[c.index("--profile") + 1] == "test" for c in calls if "--profile" in c)
     src = DESTROY.read_text()
     assert "read -r -p" in src and "read -p" not in src
+
+
+def _purge_with_table_outcomes(tmp_path, outcomes):
+    state = {**STACKS_STATE, "delete_table": {"qg-Accounts": outcomes}}
+    r, calls = _run(tmp_path, "destroy\npurge qg\n", state, purge=True)
+    attempts = [c for c in calls if len(c) > 1 and c[1] == "delete-table" and "qg-Accounts" in c]
+    return r, attempts
+
+
+def test_table_already_gone_counts_as_deleted(tmp_path):
+    r, attempts = _purge_with_table_outcomes(tmp_path, ["gone"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert len(attempts) == 1
+    assert "Deleted table: qg-Accounts (already gone)" in r.stdout
+    assert "WARNING" not in r.stdout and "INCOMPLETE" not in r.stdout
+    assert "Purged:" in r.stdout
+
+
+def test_table_delete_retries_once_and_succeeds(tmp_path):
+    for second in ("ok", "gone"):
+        r, attempts = _purge_with_table_outcomes(tmp_path, ["ThrottlingException: slow down", second])
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert len(attempts) == 2
+        assert "Deleted table: qg-Accounts" in r.stdout
+        assert "WARNING" not in r.stdout and "INCOMPLETE" not in r.stdout
+        assert "Purged:" in r.stdout
+
+
+def test_table_delete_real_failure_shows_aws_error_and_is_incomplete(tmp_path):
+    msg = "An error occurred (AccessDeniedException) when calling the DeleteTable operation: not allowed"
+    r, attempts = _purge_with_table_outcomes(tmp_path, [msg])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert len(attempts) == 2
+    assert f"WARNING: could not delete table qg-Accounts: {msg}" in r.stdout
+    assert "Purge INCOMPLETE" in r.stdout and "Purged:" not in r.stdout
+    # The other table is still deleted.
+    assert "Deleted table: qg-ServiceQuotas" in r.stdout
