@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### CI runs each check once on pull requests
+- `ci.yml` now runs on `push` only for `main` and on `pull_request` only for pull requests that target `main`. Before, a push to a branch with an open pull request started two runs of every job. Job names, permissions, pinned actions and the `concurrency` block are unchanged.
+
 ### destroy.sh --purge table delete
 - `destroy.sh --purge` no longer reports a DynamoDB table as failed when it is already gone (`ResourceNotFoundException`). A failed `delete-table` is retried once after 5 seconds, and the warning now shows the AWS error message. A real failure still ends with `Purge INCOMPLETE`. New tests in `test_destroy_purge.py`.
 

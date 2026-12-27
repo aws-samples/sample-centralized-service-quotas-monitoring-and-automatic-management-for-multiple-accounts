@@ -1,6 +1,12 @@
 name: CI
 
-on: [push, pull_request]
+# Push runs only for main. Pull requests run on the pull_request event.
+# Without the branch filter, a push to a PR branch starts a second run.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
 
 # Read-only token: no job writes to the repository, and no job uses
 # secrets or AWS credentials.
