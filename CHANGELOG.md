@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Issue templates
+- New `.github/ISSUE_TEMPLATE/` with a bug report and a feature request template that ask for the fields in CONTRIBUTING.md (steps to reproduce, version, your changes, environment). `config.yml` adds a "Report a security issue" link to the AWS vulnerability reporting page on the "New issue" page.
+
 ### CI runs each check once on pull requests
 - `ci.yml` now runs on `push` only for `main` and on `pull_request` only for pull requests that target `main`. Before, a push to a branch with an open pull request started two runs of every job. Job names, permissions, pinned actions and the `concurrency` block are unchanged.
 
