@@ -392,7 +392,10 @@ its stack.
 3. After the stacks are gone, it turns off deletion protection on the
    tables and deletes them, empties and deletes the buckets (all object
    versions), deletes the queues and log groups, and schedules the KMS keys
-   for deletion in 30 days.
+   for deletion in 30 days. If a table delete fails, it waits 5 seconds and
+   tries once more. A table that is already gone counts as deleted. If the
+   retry also fails, it prints the AWS error message and the run ends with
+   `Purge INCOMPLETE`.
 
 The purge cannot be undone. Export what you need first.
 
